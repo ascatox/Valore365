@@ -98,8 +98,12 @@ describe('PanoramicaTab KPI row', () => {
   it('on mobile shows today\'s percentage then amount in the hero and the percentage first in the carousel, in place of cash', async () => {
     setMobile(true);
     renderTab();
-    // The hero badge shows the day percentage first, then the amount.
-    expect(await screen.findByText('-2,01% · -13.333,27 €')).toBeInTheDocument();
+    // The hero shows two badges on one row: the day percentage first, then the amount, then "oggi".
+    const heroRow = (await screen.findByText('oggi')).parentElement!;
+    expect(heroRow.children).toHaveLength(3);
+    expect(heroRow.children[0]).toHaveTextContent(/^-2,01%$/);
+    expect(heroRow.children[1]).toHaveTextContent(/^-13\.333,27\s€$/);
+    expect(heroRow).not.toHaveTextContent('·');
     const pctLabel = screen.getByText('Var. giorn. %');
     expect(pctLabel.parentElement?.parentElement?.firstElementChild).toBe(pctLabel.parentElement);
     expect(pctLabel.parentElement).toHaveTextContent('-2,01%');

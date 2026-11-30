@@ -8,8 +8,13 @@ interface DashboardMobileHeroProps {
   statusText?: string | null;
 }
 
-// First thing on the mobile home: total wealth, today's move (percentage first,
-// then money, in a single badge) and total P/L.
+const dayBadgeStyles = {
+  root: { textTransform: 'none' as const, fontSize: '0.8125rem', height: 'auto', paddingBlock: 4 },
+  label: { overflow: 'visible' as const, whiteSpace: 'nowrap' as const },
+};
+
+// First thing on the mobile home: total wealth, today's move (two badges side by
+// side on one row: arrow + percentage, then money) and total P/L.
 export function DashboardMobileHero({ summary, statusText }: DashboardMobileHeroProps) {
   const currency = summary?.base_currency ?? 'EUR';
   const total = summary ? summary.market_value + summary.cash_balance : null;
@@ -25,23 +30,27 @@ export function DashboardMobileHero({ summary, statusText }: DashboardMobileHero
         {total != null ? formatMoney(total, currency) : '—'}
       </Text>
       {summary && (
-        <Group gap={8} wrap="wrap">
+        <Group gap={6} wrap="nowrap" align="center">
           <Badge
             variant="light"
             color={dayColor}
             size="lg"
             radius="xl"
             leftSection={<DayIcon size={14} />}
-            styles={{
-              root: { textTransform: 'none', fontSize: '0.8125rem', height: 'auto', paddingBlock: 4 },
-              label: { overflow: 'visible', whiteSpace: 'nowrap' },
-            }}
+            styles={dayBadgeStyles}
           >
             {formatPct(summary.day_change_pct)}
-            {' · '}
+          </Badge>
+          <Badge
+            variant="light"
+            color={dayColor}
+            size="lg"
+            radius="xl"
+            styles={dayBadgeStyles}
+          >
             {formatMoney(summary.day_change, currency, true)}
           </Badge>
-          <Text size="sm" c="dimmed">oggi</Text>
+          <Text size="sm" c="dimmed" style={{ whiteSpace: 'nowrap' }}>oggi</Text>
         </Group>
       )}
       {summary && (
