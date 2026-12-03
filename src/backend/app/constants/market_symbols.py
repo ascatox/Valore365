@@ -1,6 +1,12 @@
 """Market symbols and news symbols used by the Markets tab."""
 
 MARKET_SYMBOLS: dict[str, dict[str, list[tuple[str, str]]]] = {
+    "etf": {
+        "label": "ETF",
+        "symbols": [
+            ("VWCE.MI", "Vanguard FTSE All-World"),
+        ],
+    },
     "indices": {
         "label": "Indici",
         "symbols": [
