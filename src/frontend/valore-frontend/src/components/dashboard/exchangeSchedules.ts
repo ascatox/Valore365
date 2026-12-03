@@ -9,6 +9,8 @@ export interface ExchangeSchedule {
 }
 
 export const EXCHANGE_SCHEDULES: Record<string, ExchangeSchedule> = {
+  // ETF (Borsa Italiana)
+  'VWCE.MI':    { exchange: 'Borsa Italiana', tz: 'Europe/Rome',  openHour: 9,  openMin: 0,  closeHour: 17, closeMin: 30, weekdays: true },
   // US indices
   '^GSPC':      { exchange: 'NYSE',      tz: 'America/New_York',  openHour: 9,  openMin: 30, closeHour: 16, closeMin: 0,  weekdays: true },
   '^DJI':       { exchange: 'NYSE',      tz: 'America/New_York',  openHour: 9,  openMin: 30, closeHour: 16, closeMin: 0,  weekdays: true },
