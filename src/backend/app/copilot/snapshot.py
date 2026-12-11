@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from ..copilot_tools import PERFORMANCE_PERIODS
 from ..services.performance_service import PerformanceService
 from ..repository import PortfolioRepository
 from ..services.portfolio_doctor import analyze_portfolio_health, compute_weighted_ter, run_monte_carlo_projection
@@ -138,6 +139,49 @@ def doctor_snapshot(doctor) -> dict:
     }
 
 
+SNAPSHOT_PERFORMANCE_NOTE = (
+    "twr_<periodo> e mwr_<periodo> sono rendimenti di PERIODO in percentuale (non annualizzati); "
+    "TWR = time-weighted, MWR = money-weighted (XIRR, ACT/365). Solo i campi *_annualized sono "
+    "annualizzati e compaiono solo per finestre di almeno 365 giorni. mwr_<periodo> nullo = MWR "
+    "non calcolabile (es. non convergente o dati insufficienti), non zero."
+)
+
+
+def _round2(value) -> float | None:
+    return round(float(value), 2) if value is not None else None
+
+
+def performance_snapshot(perf_service, portfolio_id, user_id: str) -> dict:
+    """Compact performance section: TWR/MWR per period from one summary per period.
+
+    Same periods and values as the get_performance tool, so the copilot does not
+    need to call it when this section is in the snapshot. A period whose summary
+    fails is omitted; the note is added only when at least one period is present.
+    """
+    perf_data: dict = {}
+    for period in PERFORMANCE_PERIODS:
+        try:
+            ps = perf_service.get_performance_summary(portfolio_id, user_id, period)
+            twr = getattr(ps, "twr", None)
+            mwr = getattr(ps, "mwr", None)
+            row: dict = {
+                f"twr_{period}": _round2(getattr(twr, "twr_pct", None)),
+                f"mwr_{period}": _round2(getattr(mwr, "mwr_pct", None)),
+            }
+            twr_annualized = _round2(getattr(twr, "twr_annualized_pct", None))
+            if twr_annualized is not None:
+                row[f"twr_{period}_annualized"] = twr_annualized
+            mwr_annualized = _round2(getattr(mwr, "mwr_annualized_pct", None))
+            if mwr_annualized is not None:
+                row[f"mwr_{period}_annualized"] = mwr_annualized
+        except Exception:
+            continue
+        perf_data.update(row)
+    if perf_data:
+        perf_data["performance_note"] = SNAPSHOT_PERFORMANCE_NOTE
+    return perf_data
+
+
 def monte_carlo_snapshot(monte_carlo) -> dict:
     """Compact Monte Carlo section of a snapshot (single or aggregate projection)."""
     return {
@@ -238,18 +282,12 @@ def build_portfolio_snapshot_light(
         except Exception:
             pass
 
-    # Performance summary (compact -- just TWR percentages)
+    # Performance summary (compact -- TWR/MWR period returns, annualized when >= 1 year)
     if bool(scope["include_performance"]):
         try:
             from ..services.performance_service import PerformanceService
             perf_service = PerformanceService(repo)
-            perf_data = {}
-            for period in ("1m", "3m", "ytd", "1y"):
-                try:
-                    ps = perf_service.get_performance_summary(portfolio_id, user_id, period)
-                    perf_data[f"twr_{period}"] = round(ps.twr.twr_pct, 2) if ps.twr.twr_pct is not None else None
-                except Exception:
-                    pass
+            perf_data = performance_snapshot(perf_service, portfolio_id, user_id)
             if perf_data:
                 snapshot["performance"] = perf_data
         except Exception:
@@ -497,14 +535,8 @@ def build_portfolio_snapshot(
     except Exception:
         best = worst = None
 
-    # Performance summary
-    perf_data = {}
-    for period in ("1m", "3m", "ytd", "1y"):
-        try:
-            ps = perf_service.get_performance_summary(portfolio_id, user_id, period)
-            perf_data[f"twr_{period}"] = round(ps.twr.twr_pct, 2) if ps.twr.twr_pct is not None else None
-        except Exception:
-            pass
+    # Performance summary (TWR/MWR period returns, annualized when >= 1 year)
+    perf_data = performance_snapshot(perf_service, portfolio_id, user_id)
 
     # Limit positions to top 30 by weight
     sorted_positions = sorted(positions, key=lambda p: p.weight, reverse=True)[:30]
