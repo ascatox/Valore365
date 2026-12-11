@@ -7,26 +7,42 @@ const isPrivacyModeEnabled = () => {
   return window.localStorage.getItem(STORAGE_KEYS.privacyModeEnabled) === 'true';
 };
 
+/**
+ * True when `value` rounds to zero at `decimals` precision (0, -0, -0.004 at
+ * 2 decimals...). Such values are displayed as a plain, unsigned zero with a
+ * neutral colour: never "-0,00" or "+-0,00%", never red/green.
+ */
+export const isZeroAtPrecision = (value: number, decimals = 2) =>
+  Math.abs(value) < 0.5 / 10 ** decimals;
+
 export const formatNum = (value: number, decimals = 2) =>
   new Intl.NumberFormat('it-IT', {
     useGrouping: 'always',
     minimumFractionDigits: decimals,
     maximumFractionDigits: decimals,
-  }).format(value);
+  }).format(isZeroAtPrecision(value, decimals) ? 0 : value);
 
-export const formatPct = (value: number) => `${value >= 0 ? '+' : ''}${formatNum(value, 2)}%`;
+export const formatPct = (value: number) => {
+  if (isZeroAtPrecision(value, 2)) return `${formatNum(0, 2)}%`;
+  return `${value > 0 ? '+' : ''}${formatNum(value, 2)}%`;
+};
 
-export const getVariationColor = (value: number) => (value > 0 ? 'green' : value < 0 ? 'red' : 'gray');
+export const getVariationColor = (value: number) => {
+  if (Number.isNaN(value) || isZeroAtPrecision(value, 2)) return 'gray';
+  return value > 0 ? 'green' : 'red';
+};
 
 export const formatMoney = (value: number, currency = 'EUR', withSign = false) => {
   if (isPrivacyModeEnabled()) return PRIVACY_MASK;
-  const formatted = new Intl.NumberFormat('it-IT', {
+  const formatter = new Intl.NumberFormat('it-IT', {
     useGrouping: 'always',
     style: 'currency',
     currency,
     maximumFractionDigits: 2,
-  }).format(Math.abs(value));
+  });
+  const formatted = formatter.format(Math.abs(value));
   if (!withSign) return formatted;
+  if (isZeroAtPrecision(value, formatter.resolvedOptions().maximumFractionDigits ?? 2)) return formatted;
   return `${value > 0 ? '+' : value < 0 ? '-' : ''}${formatted}`;
 };
 
@@ -36,12 +52,14 @@ export const formatMoney = (value: number, currency = 'EUR', withSign = false) =
 export const formatMoneyOrNA = (value: number | null | undefined, currency?: string | null) => {
   if (isPrivacyModeEnabled()) return PRIVACY_MASK;
   if (value == null || !Number.isFinite(value)) return 'N/D';
-  return new Intl.NumberFormat('it-IT', {
+  const formatter = new Intl.NumberFormat('it-IT', {
     useGrouping: 'always',
     style: 'currency',
     currency: currency || 'EUR',
     maximumFractionDigits: 2,
-  }).format(value);
+  });
+  const digits = formatter.resolvedOptions().maximumFractionDigits ?? 2;
+  return formatter.format(isZeroAtPrecision(value, digits) ? 0 : value);
 };
 
 export const formatTransactionSideLabel = (side: string) => {

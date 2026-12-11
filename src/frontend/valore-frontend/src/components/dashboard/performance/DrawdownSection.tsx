@@ -8,9 +8,9 @@ interface DrawdownData {
   max_drawdown_pct: number;
   current_drawdown_pct: number;
   peak_value: number | null;
-  peak_date: string;
-  max_drawdown_start: string;
-  max_drawdown_end: string;
+  peak_date: string | null;
+  max_drawdown_start: string | null;
+  max_drawdown_end: string | null;
 }
 
 interface DrawdownSectionProps {
