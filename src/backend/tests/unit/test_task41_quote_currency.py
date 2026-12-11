@@ -591,3 +591,40 @@ def test_backfill_instructions_use_the_daily_backfill_route(realign):
         "  POST /api/prices/backfill-daily?portfolio_id=3&days=2000&asset_scope=all",
         "  POST /api/prices/backfill-daily?portfolio_id=7&days=2000&asset_scope=all",
     ]
+
+
+# --- get_fx_table: the shared FX lookup for routes (rebalance preview) ---------
+
+
+def _utilities_repo(rows):
+    from app.repository._utilities import UtilitiesMixin
+
+    class _UtilRepo(UtilitiesMixin):
+        def __init__(self) -> None:
+            self.engine = _Engine(rows)
+
+    return _UtilRepo()
+
+
+def test_get_fx_table_makes_no_query_when_no_series_is_needed():
+    repo = _utilities_repo([])
+    repo.engine.begin = lambda: (_ for _ in ()).throw(AssertionError("no query expected"))
+
+    fx = repo.get_fx_table(["GBP", "GBX", None], "GBP")
+
+    assert fx.rate("GBP", None) == 1.0
+    assert fx.rate("GBX", None) == pytest.approx(0.01)
+
+
+def test_get_fx_table_reads_the_series_and_converts_minor_units():
+    repo = _utilities_repo([
+        {"from_ccy": "GBP", "to_ccy": "EUR", "price_date": date(2026, 12, 9), "rate": 1.18},
+        {"from_ccy": "GBP", "to_ccy": "EUR", "price_date": date(2026, 12, 10), "rate": 1.20},
+    ])
+
+    fx = repo.get_fx_table(["GBX", "USD", "EUR"], "EUR")
+
+    assert fx.rate("GBX", None) == pytest.approx(0.012)
+    assert fx.rate("GBP", None) == pytest.approx(1.20)
+    assert fx.rate("USD", None) is None
+    assert repo.engine.conn.params == [{"from_ccy": ["GBP", "USD"], "to_ccy": ["EUR"]}]

@@ -26,7 +26,7 @@ from ..crypto import (
 from ._base import PortfolioData
 from ._transactions import decrypt_notes
 from ._cash_model import cash_delta, fold_cash
-from ._fx import FxTable, load_fx_tables
+from ._fx import FxTable, fx_series_needed, load_fx_table, load_fx_tables
 from ._scope import load_scope_portfolios
 
 
@@ -280,6 +280,17 @@ class UtilitiesMixin:
                 {"asset_ids": asset_ids},
             ).mappings().all()
         return {int(r["id"]): str(r["quote_currency"]) for r in rows}
+
+    def get_fx_table(self, currencies: list[str | None], base_currency: str) -> FxTable:
+        """FxTable converting ``currencies`` into ``base_currency`` (shared FX rule, repository/_fx.py).
+
+        For routes that convert outside the repository (rebalance preview).
+        No query when no series is needed (base currency, minor unit of the base).
+        """
+        if not fx_series_needed(currencies, base_currency):
+            return FxTable(base_currency, [])
+        with self.engine.begin() as conn:
+            return load_fx_table(conn, currencies, base_currency)
 
     def get_price_coverage(self, portfolio_id: int, days: int = 365, user_id: str | None = None) -> list[dict]:
         """Return price bar coverage stats for each asset in the portfolio target allocation."""
