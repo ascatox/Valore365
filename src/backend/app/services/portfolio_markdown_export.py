@@ -268,13 +268,32 @@ def render_snapshot_markdown(
             performance_rows,
         ))
     elif snapshot.get("performance"):
-        lines.append("")
-        lines.append("## Performance (TWR di periodo)")
-        lines.append("")
-        lines.extend(_md_table(
-            ["Periodo", "TWR"],
-            [[k.removeprefix("twr_"), _num(v, suffix="%")] for k, v in snapshot["performance"].items()],
-        ))
+        # Snapshot section: twr_<p>, mwr_<p>, optional twr_<p>_annualized /
+        # mwr_<p>_annualized and a performance_note. Only twr_<p> starts a row.
+        perf = snapshot["performance"]
+        fallback_rows = [
+            [
+                period,
+                _num(value, suffix="%"),
+                _num(perf.get(f"mwr_{period}"), suffix="%"),
+                _num(perf.get(f"twr_{period}_annualized"), suffix="%"),
+                _num(perf.get(f"mwr_{period}_annualized"), suffix="%"),
+            ]
+            for key, value in perf.items()
+            if key.startswith("twr_")
+            and (period := key.removeprefix("twr_"))
+            and "_" not in period
+        ]
+        if fallback_rows:
+            lines.append("")
+            lines.append("## Performance (rendimenti di periodo)")
+            lines.append("")
+            lines.append(
+                "TWR e MWR sono rendimenti di periodo; le colonne annualizzate "
+                "sono valorizzate solo per periodi di almeno un anno. N/D = dato non calcolabile, non zero."
+            )
+            lines.append("")
+            lines.extend(_md_table(["Periodo", "TWR", "MWR", "TWR ann.", "MWR ann."], fallback_rows))
 
     # --- Salute del portafoglio (Doctor) ---
     doctor = snapshot.get("doctor")

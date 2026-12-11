@@ -122,7 +122,44 @@ def test_export_labels_state_units_and_definitions():
     assert 'Non include dividendi' in markdown
 
 
-# --- Vista aggregata (TASK-29) -------------------------------------------------
+def test_fallback_performance_renders_only_period_rows_from_snapshot():
+    snapshot = _full_snapshot()
+    snapshot['performance'] = {
+        'twr_1m': 1.23,
+        'mwr_1m': 1.5,
+        'twr_3m': 2.5,
+        'mwr_3m': None,
+        'twr_1y': 8.46,
+        'mwr_1y': 9.12,
+        'twr_1y_annualized': 8.4,
+        'mwr_1y_annualized': 9.05,
+        'performance_note': 'twr_<periodo> e mwr_<periodo> sono rendimenti di PERIODO',
+    }
+
+    markdown = render_snapshot_markdown(snapshot, 1, performance_rows=None)
+
+    assert '## Performance (rendimenti di periodo)' in markdown
+    assert '| Periodo | TWR | MWR | TWR ann. | MWR ann. |' in markdown
+    assert '| 1m | 1.23% | 1.50% | N/D | N/D |' in markdown
+    assert '| 3m | 2.50% | N/D | N/D | N/D |' in markdown
+    assert '| 1y | 8.46% | 9.12% | 8.40% | 9.05% |' in markdown
+    # Only twr_<period> keys start a row: no MWR, annualized or note rows.
+    assert '| 1y_annualized |' not in markdown
+    assert '| mwr_' not in markdown
+    assert 'performance_note' not in markdown
+    assert 'rendimenti di PERIODO' not in markdown
+
+
+def test_fallback_performance_skipped_without_twr_periods():
+    snapshot = _full_snapshot()
+    snapshot['performance'] = {'performance_note': 'solo nota'}
+
+    markdown = render_snapshot_markdown(snapshot, 1, performance_rows=None)
+
+    assert '## Performance' not in markdown
+
+
+# --- Vista aggregata (TASK-29)-------------------------------------------------
 
 from types import SimpleNamespace  # noqa: E402
 
