@@ -129,10 +129,13 @@ class _ScriptedConn:
             ])
 
         if "from fx_rates_1d" in sql:
+            # FX series are read whole (repository/_fx.py: the earliest-rate
+            # fallback needs rates dated after the day being valued).
             wanted = set(params["from_ccy"])
-            cutoff = params["target_date"]
+            cutoff = params.get("target_date")
             return _ScriptedResult([
-                r for r in self.fx_rates if r["from_ccy"] in wanted and r["price_date"] <= cutoff
+                r for r in self.fx_rates
+                if r["from_ccy"] in wanted and (cutoff is None or r["price_date"] <= cutoff)
             ])
 
         raise AssertionError(f"unexpected query: {sql}")

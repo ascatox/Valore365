@@ -35,7 +35,9 @@ class _Conn:
                 {"asset_id": aid, "provider_symbol": f"SYM{aid}"} for aid in params["asset_ids"]
             ])
         if "from fx_rates_1d" in sql:
-            return _Result([{"from_ccy": "USD", "rate": 0.50}])
+            return _Result([
+                {"from_ccy": "USD", "to_ccy": "EUR", "price_date": datetime(2026, 9, 11).date(), "rate": 0.50},
+            ])
         raise AssertionError(f"unexpected query: {sql}")
 
 

@@ -1,5 +1,4 @@
 import json
-from bisect import bisect_right
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import date
@@ -27,6 +26,7 @@ from ..crypto import (
 from ._base import PortfolioData
 from ._transactions import decrypt_notes
 from ._cash_model import cash_delta, fold_cash
+from ._fx import FxTable, load_fx_tables
 from ._scope import load_scope_portfolios
 
 
@@ -100,7 +100,8 @@ class CashBalanceDetail:
     cumulative implicit contributions. ``components``: the positive amount of
     every component in base currency (signs in CASH_COMPONENT_SIGNS), adding
     up to ``balance``. ``fx_missing_currencies``: currencies of transactions
-    with no rate on or before their trade date (converted at 1.0, so the
+    with no rate on or before their trade date (converted at the earliest
+    stored rate, or at 1.0 when the currency has no FX series at all, so the
     balance is approximate). ``nominal_by_currency``: the same deltas summed
     per currency without conversion (opening cash and implicit contributions
     in the base currency).
@@ -129,7 +130,8 @@ def _cash_balance_detail(
     base_currency: str,
     opening_cash_balance: float,
     rows: list[dict],
-    fx_rows: list[dict],
+    fx_rows: list[dict] | None = None,
+    fx: FxTable | None = None,
 ) -> CashBalanceDetail:
     """The one cash rule (TASK-47, TASK-49): the performance cash model, folded to today.
 
@@ -137,30 +139,17 @@ def _cash_balance_detail(
     the aggregates, Monte Carlo and the rebalance. ``rows`` are every
     transaction of the portfolio in (trade_at, id) order, trades included.
     The opening balance is cash available before the first transaction (see
-    ``_cash_model``). Every transaction in a non-base currency is converted at
-    the rate of its trade date (last rate on or before it), like the
-    valuation fold and the cost basis of the positions. A transaction without
-    such a rate is converted at 1.0 and its currency is reported, never
-    silently. O(n) in the number of transactions.
+    ``_cash_model``). Every transaction in a non-base currency is converted
+    with the shared FX rule (``repository/_fx.py``), like the valuation fold,
+    the external flows and the cost basis of the positions: the last rate on
+    or before its trade date; before the first stored rate, the earliest
+    one; with no series at all, 1.0 (the minor-unit factor for GBX / ILA /
+    ZAC). The last two are approximations and their currency is reported,
+    never silently. ``fx`` is the FxTable into ``base_currency`` (else built
+    from ``fx_rows``). O(n) in the number of transactions.
     """
-    fx_series: dict[str, list[tuple[date, float]]] = defaultdict(list)
-    for row in fx_rows:
-        fx_series[str(row["from_ccy"])].append((row["price_date"], float(row["rate"])))
-    fx_dates = {ccy: [d for d, _ in series] for ccy, series in fx_series.items()}
-
-    def fx_rate_on_or_before(currency: str, day: date | None) -> float | None:
-        if currency == base_currency:
-            return 1.0
-        if day is None:
-            return None
-        series = fx_series.get(currency)
-        dates = fx_dates.get(currency)
-        if not series or not dates:
-            return None
-        idx = bisect_right(dates, day) - 1
-        if idx < 0:
-            return None
-        return series[idx][1]
+    if fx is None:
+        fx = FxTable(base_currency, fx_rows or [])
 
     opening = float(opening_cash_balance)
     nominal: dict[str, float] = defaultdict(float)
@@ -184,11 +173,10 @@ def _cash_balance_detail(
             float(row.get("fees") or 0.0),
         )
         nominal[trade_ccy] += amount
-        fx_rate = fx_rate_on_or_before(trade_ccy, row.get("trade_date"))
-        if fx_rate is None:
-            missing.add(trade_ccy)
-            fx_rate = 1.0
-        delta = amount * fx_rate
+        trade_day = row.get("trade_date")
+        if not fx.has_rate_on_or_before(trade_ccy, trade_day):
+            missing.add(fx.series_currency(trade_ccy) or trade_ccy)
+        delta = amount * fx.rate_or_par(trade_ccy, trade_day)
         components[component] += delta * CASH_COMPONENT_SIGNS[component]
         deltas.append((row.get("trade_date"), delta))
 
@@ -530,49 +518,23 @@ class UtilitiesMixin:
         for row in tx_rows:
             rows_by_portfolio[int(row["portfolio_id"])].append(dict(row))
 
-        fx_needed = sorted(
-            {
-                str(row["trade_currency"])
-                for row in tx_rows
-                if row["trade_currency"] is not None
-                and str(row["trade_currency"]) != base_by_portfolio.get(int(row["portfolio_id"]))
-            }
-        )
-        # Portfolios can have different base currencies, so fetch every needed
-        # pair at once and hand each portfolio only the rates into its own base.
-        fx_by_base: dict[str, list[dict]] = defaultdict(list)
-        if fx_needed:
-            max_trade_day = max(
-                (row["trade_date"] for row in tx_rows if row["trade_date"] is not None),
-                default=None,
-            )
-            if max_trade_day is not None:
-                fx_rows = conn.execute(
-                    text(
-                        """
-                        select from_ccy, to_ccy, price_date, rate::float8 as rate
-                        from fx_rates_1d
-                        where from_ccy = any(:from_ccy)
-                          and to_ccy = any(:to_ccy)
-                          and price_date <= :max_trade_day
-                        order by from_ccy asc, price_date asc
-                        """
-                    ),
-                    {
-                        "from_ccy": fx_needed,
-                        "to_ccy": sorted(set(base_by_portfolio.values())),
-                        "max_trade_day": max_trade_day,
-                    },
-                ).mappings().all()
-                for row in fx_rows:
-                    fx_by_base[str(row["to_ccy"])].append(dict(row))
+        # Portfolios can have different base currencies: every needed series
+        # comes back in one query (whole series, no date bound: the
+        # earliest-rate fallback needs rates after the trade date), and each
+        # portfolio converts into its own base.
+        currencies_by_base: dict[str, set[str]] = defaultdict(set)
+        for row in tx_rows:
+            base = base_by_portfolio.get(int(row["portfolio_id"]))
+            if base is not None and row["trade_currency"] is not None:
+                currencies_by_base[base].add(str(row["trade_currency"]))
+        fx_by_base = load_fx_tables(conn, currencies_by_base) if currencies_by_base else {}
 
         return {
             p.id: _cash_balance_detail(
                 base_currency=p.base_currency,
                 opening_cash_balance=p.cash_balance,
                 rows=rows_by_portfolio.get(p.id, []),
-                fx_rows=fx_by_base.get(p.base_currency, []),
+                fx=fx_by_base.get(p.base_currency),
             )
             for p in portfolios
         }

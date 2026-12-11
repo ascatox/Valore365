@@ -7,6 +7,7 @@ from sqlalchemy import Date, bindparam, text
 
 from ..crypto import decrypt_field, encrypt_field
 from ._cash_model import cash_delta, settle_day
+from ._fx import load_fx_table
 from ._scope import (
     EMPTY_SCOPE_MESSAGE,
     NOT_FOUND_MESSAGE,
@@ -437,51 +438,18 @@ class TransactionsMixin:
                     for pid, day, amount in sorted(openings, key=lambda o: o[1])
                 ]
 
-            max_day = max(row["trade_at"].date() for row in selected)
-            currencies = sorted(
-                {str(row["trade_currency"]) for row in selected if str(row["trade_currency"]) != base_ccy}
-            )
-            fx_rows = []
-            if currencies:
-                fx_rows = conn.execute(
-                    text(
-                        """
-                        select from_ccy, price_date, rate::float8 as rate
-                        from fx_rates_1d
-                        where from_ccy = any(:from_ccy)
-                          and to_ccy = :to_ccy
-                          and price_date <= :max_day
-                        order by from_ccy asc, price_date asc
-                        """
-                    ),
-                    {"from_ccy": currencies, "to_ccy": base_ccy, "max_day": max_day},
-                ).mappings().all()
-
-        fx_series: dict[str, list[tuple[date, float]]] = defaultdict(list)
-        for row in fx_rows:
-            fx_series[str(row["from_ccy"])].append((row["price_date"], float(row["rate"])))
-        fx_dates = {ccy: [d for d, _ in points] for ccy, points in fx_series.items()}
-
-        def fx_rate_on_or_before(currency: str, day: date) -> float:
-            if currency == base_ccy:
-                return 1.0
-            series = fx_series.get(currency)
-            dates = fx_dates.get(currency)
-            if not series or not dates:
-                return 1.0
-            idx = bisect_right(dates, day) - 1
-            if idx < 0:
-                return 1.0
-            return series[idx][1]
+            # The same FX rule as the valuation fold (repository/_fx.py), so a
+            # row moves the fold's cash and the external flows by the same amount.
+            fx = load_fx_table(conn, [row["trade_currency"] for row in selected], base_ccy)
 
         out: list[tuple[int, CashFlowEntry]] = []
         for row in selected:
             side = str(row["side"])
             trade_day = row["trade_at"].date()
             amount = float(row["quantity"]) * float(row["price"])
-            fx = fx_rate_on_or_before(str(row["trade_currency"]), trade_day)
-            amount_base = amount * fx
-            costs_base = (float(row["fees"]) + float(row["taxes"])) * fx
+            rate = fx.rate_or_par(str(row["trade_currency"]), trade_day)
+            amount_base = amount * rate
+            costs_base = (float(row["fees"]) + float(row["taxes"])) * rate
 
             if side == "buy":
                 # Investor outflow: price + fees/taxes (same sign as deposit)
@@ -491,7 +459,7 @@ class TransactionsMixin:
                 signed = -(amount_base - costs_base)
             elif side == "dividend":
                 # Net of withholding taxes, like the cash balance (TASK-47).
-                signed = amount_base - float(row["taxes"]) * fx
+                signed = amount_base - float(row["taxes"]) * rate
             elif side in {"deposit", "interest"}:
                 signed = amount_base
             else:  # withdrawal, fee
@@ -536,7 +504,13 @@ class TransactionsMixin:
         transaction/price/FX history needed for the last requested day is a
         superset of every earlier day's, so it is fetched once here and folded
         forward: holdings and cash accumulate across an ascending walk, and each
-        day picks its prices with the same bisect used for a single date.
+        day picks its prices with the same bisect used for a single date. FX
+        series are read whole (repository/_fx.py: a day before the first
+        stored rate takes the earliest one).
+
+        A holding with no price bar on or before the day, or with no FX series
+        for its quote currency, is valued at its average cost in base
+        currency, exactly as get_positions does (price_fallback='avg_cost').
         """
         wanted = sorted({d for d in target_dates})
         if not wanted:
@@ -595,52 +569,14 @@ class TransactionsMixin:
                     {"asset_ids": asset_ids, "target_date": max_date},
                 ).mappings().all()
 
-            fx_needed = sorted(
-                {
-                    str(r["trade_currency"])
-                    for r in tx_rows
-                    if r["trade_currency"] is not None and str(r["trade_currency"]) != base_ccy
-                }
-                | {
-                    meta.quote_currency
-                    for meta in asset_meta.values()
-                    if meta.quote_currency != base_ccy
-                }
+            # Trade and quote currencies, through the shared FX rule
+            # (repository/_fx.py): the same rates as positions, cash and flows.
+            fx = load_fx_table(
+                conn,
+                [r["trade_currency"] for r in tx_rows]
+                + [meta.quote_currency for meta in asset_meta.values()],
+                base_ccy,
             )
-            fx_rows = []
-            if fx_needed:
-                fx_rows = conn.execute(
-                    text(
-                        """
-                        select from_ccy, price_date, rate::float8 as rate
-                        from fx_rates_1d
-                        where from_ccy = any(:from_ccy)
-                          and to_ccy = :to_ccy
-                          and price_date <= :target_date
-                        order by from_ccy asc, price_date asc
-                        """
-                    ),
-                    {"from_ccy": fx_needed, "to_ccy": base_ccy, "target_date": max_date},
-                ).mappings().all()
-
-        fx_series: dict[str, list[tuple[date, float]]] = defaultdict(list)
-        for row in fx_rows:
-            fx_series[str(row["from_ccy"])].append((row["price_date"], float(row["rate"])))
-        fx_dates = {ccy: [d for d, _ in series] for ccy, series in fx_series.items()}
-
-        def fx_rate_on_or_before(currency: str, day: date | None) -> float:
-            if currency == base_ccy:
-                return 1.0
-            if day is None:
-                return 1.0
-            series = fx_series.get(currency)
-            dates = fx_dates.get(currency)
-            if not series or not dates:
-                return 1.0
-            idx = bisect_right(dates, day) - 1
-            if idx < 0:
-                return 1.0
-            return series[idx][1]
 
         price_series: dict[int, list[tuple[date, float]]] = defaultdict(list)
         for row in price_rows:
@@ -660,6 +596,15 @@ class TransactionsMixin:
             # before the first transaction (TASK-49): it enters on the first
             # transaction day, where the external flows carry it as a deposit.
             holdings: dict[int, float] = defaultdict(float)
+            # Cost basis in base currency per asset, with the rule of the
+            # positions (_positions.py): buys add price + fees/taxes at the
+            # trade-date FX, sells remove avg cost x sold quantity. A holding
+            # without a price (or without any FX series for its quote
+            # currency) is valued at that cost, as the positions do
+            # (price_fallback='avg_cost'): valuing it at 0 made a fake loss on
+            # the buy day and a fake gain when its prices started, and broke
+            # summary market_value + cash_balance == last value (TASK-49).
+            cost: dict[int, float] = defaultdict(float)
             cash_balance = float(portfolio.cash_balance or 0.0)
             applied = 0
             open_day: date | None = None
@@ -680,22 +625,27 @@ class TransactionsMixin:
                         cash_balance, _ = settle_day(cash_balance)
                     open_day = trade_day
                     trade_ccy = str(row["trade_currency"])
-                    fx = fx_rate_on_or_before(trade_ccy, trade_day)
-                    amount_base = qty * price * fx
-                    taxes_base = float(row.get("taxes") or 0.0) * fx
-                    costs_base = float(row.get("fees") or 0.0) * fx + taxes_base
+                    rate = fx.rate_or_par(trade_ccy, trade_day)
+                    amount_base = qty * price * rate
+                    taxes_base = float(row.get("taxes") or 0.0) * rate
+                    costs_base = float(row.get("fees") or 0.0) * rate + taxes_base
                     cash_balance += cash_delta(side, amount_base, costs_base, taxes_base)
 
+                    aid = row["asset_id"]
+                    if aid is None or side not in ("buy", "sell"):
+                        continue
+                    aid = int(aid)
                     if side == "buy":
-                        aid = row["asset_id"]
-                        if aid is None:
+                        holdings[aid] += qty
+                        cost[aid] += amount_base + costs_base
+                    else:
+                        held = holdings[aid]
+                        if held <= 0:
                             continue
-                        holdings[int(aid)] += qty
-                    elif side == "sell":
-                        aid = row["asset_id"]
-                        if aid is None:
-                            continue
-                        holdings[int(aid)] = max(0.0, holdings[int(aid)] - qty)
+                        sold_qty = min(qty, held)
+                        avg_cost = cost[aid] / held
+                        holdings[aid] = held - sold_qty
+                        cost[aid] = max(cost[aid] - avg_cost * sold_qty, 0.0)
 
                 # Every row dated <= target_date is in, so the last day folded
                 # is complete and can be settled (idempotent). Before the first
@@ -714,19 +664,21 @@ class TransactionsMixin:
                 for aid, qty in holdings.items():
                     if qty <= 0:
                         continue
-                    series = price_series.get(aid)
-                    dates = price_dates.get(aid)
-                    if not series or not dates:
-                        continue
-                    idx = bisect_right(dates, target_date) - 1
-                    if idx < 0:
-                        continue
-                    px_day, px = series[idx]
+                    asset_value: float | None = None
                     meta = asset_meta.get(aid)
-                    if meta is None:
-                        continue
-                    fx = fx_rate_on_or_before(meta.quote_currency, px_day)
-                    total_assets_value += qty * px * fx
+                    dates = price_dates.get(aid)
+                    if meta is not None and dates:
+                        idx = bisect_right(dates, target_date) - 1
+                        if idx >= 0:
+                            px_day, px = price_series[aid][idx]
+                            quote_rate = fx.rate(meta.quote_currency, px_day)
+                            if quote_rate is not None:
+                                asset_value = qty * px * quote_rate
+                    if asset_value is None:
+                        # No bar on or before this day, no FX series for the
+                        # quote currency, or no metadata: at average cost.
+                        asset_value = cost[aid]
+                    total_assets_value += asset_value
 
                 values[target_date] = round(cash_balance + total_assets_value, 2)
 

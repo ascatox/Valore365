@@ -1,5 +1,4 @@
 import math
-from bisect import bisect_right
 from collections import defaultdict
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -10,6 +9,7 @@ from sqlalchemy import text
 from ..price_validation import DEFAULT_STALE_MAX_SESSIONS, assess_price_freshness
 from ..models import PeriodPerformer, Position
 from ._base import _finite
+from ._fx import load_fx_table
 from ._scope import EMPTY_SCOPE_MESSAGE, load_scope_portfolios, normalize_portfolio_ids, row_portfolio_id
 
 
@@ -327,59 +327,23 @@ class PositionsMixin:
                     if math.isfinite(v):
                         prev_close_by_asset[int(r["asset_id"])] = v
 
-            fx_currencies = sorted(
-                {
-                    str(r["trade_currency"])
-                    for r in tx_rows
-                    if r.get("trade_currency") and str(r["trade_currency"]) != base_ccy
-                }
-                | {
-                    meta.quote_currency
-                    for meta in asset_meta.values()
-                    if meta.quote_currency != base_ccy
-                }
+            # Trade and quote currencies through the shared FX rule
+            # (repository/_fx.py), like cash, flows and the valuation fold.
+            fx = load_fx_table(
+                conn,
+                [r.get("trade_currency") for r in tx_rows]
+                + [meta.quote_currency for meta in asset_meta.values()],
+                base_ccy,
             )
-            fx_rows = []
-            if fx_currencies:
-                fx_rows = conn.execute(
-                    text(
-                        """
-                        select from_ccy, price_date, rate::float8 as rate
-                        from fx_rates_1d
-                        where from_ccy = any(:from_ccy)
-                          and to_ccy = :to_ccy
-                        order by from_ccy asc, price_date asc
-                        """
-                    ),
-                    {"from_ccy": fx_currencies, "to_ccy": base_ccy},
-                ).mappings().all()
 
             # Lots are folded per (portfolio, asset): average cost and sell
             # clamping are per portfolio, exactly as for a single portfolio.
             grouped: dict[tuple[int, int], dict[str, float]] = defaultdict(lambda: {"quantity": 0.0, "cost": 0.0})
-            # Currencies whose FX rate was missing, per asset (TASK-47: reported, not hidden).
+            # Currencies whose FX rate was missing, per asset (TASK-47: reported,
+            # not hidden): no series at all, or no rate on or before the day
+            # (the earliest stored rate then supplies the value).
             fx_missing_by_asset: dict[int, set[str]] = defaultdict(set)
             first_trade_at_by_asset: dict[int, datetime] = {}
-            fx_series: dict[str, list[tuple[date, float]]] = defaultdict(list)
-            for row in fx_rows:
-                fx_series[str(row["from_ccy"])].append((row["price_date"], float(row["rate"])))
-
-            fx_dates = {ccy: [d for d, _ in series] for ccy, series in fx_series.items()}
-
-            def fx_rate_on_or_before(currency: str, day: date | None) -> float | None:
-                if currency == base_ccy:
-                    return 1.0
-                if day is None:
-                    return None
-                series = fx_series.get(currency)
-                dates = fx_dates.get(currency)
-                if not series or not dates:
-                    return None
-                idx = bisect_right(dates, day) - 1
-                if idx < 0:
-                    return None
-                return series[idx][1]
-
             for tx in tx_rows:
                 aid = int(tx["asset_id"])
                 lot = grouped[(row_portfolio_id(tx, scope_ids), aid)]
@@ -394,10 +358,9 @@ class PositionsMixin:
                 taxes = float(tx["taxes"])
                 trade_day = tx["trade_date"]
                 trade_ccy = str(tx["trade_currency"])
-                tx_fx = fx_rate_on_or_before(trade_ccy, trade_day)
-                if tx_fx is None:
-                    fx_missing_by_asset[aid].add(trade_ccy)
-                    tx_fx = 1.0
+                if not fx.has_rate_on_or_before(trade_ccy, trade_day):
+                    fx_missing_by_asset[aid].add(fx.series_currency(trade_ccy) or trade_ccy)
+                tx_fx = fx.rate_or_par(trade_ccy, trade_day)
                 gross_cost_base = qty * price * tx_fx
                 fees_taxes_base = (fees + taxes) * tx_fx
 
@@ -433,9 +396,12 @@ class PositionsMixin:
                 avg_cost = lot["cost"] / qty if qty else 0.0
                 price_info = daily_prices.get(aid)
                 meta = asset_meta.get(aid)
-                # Without a price, or without the FX rate of the quote currency,
-                # the position is still valued (at avg cost, P/L 0), but the
-                # fallback is flagged on the position (TASK-47).
+                # Without a price, or without any FX series for the quote
+                # currency, the position is still valued (at avg cost, P/L 0),
+                # but the fallback is flagged on the position (TASK-47). The
+                # valuation fold applies the same rule. A price older than the
+                # first stored rate takes the earliest rate, flagged in
+                # fx_missing_currencies.
                 market_price = avg_cost
                 price_fallback: str | None = "avg_cost"
                 raw_price: float | None = None  # price in quote currency (no FX)
@@ -444,12 +410,12 @@ class PositionsMixin:
                     price_day, latest_close = price_info
                     raw_price = latest_close
                     price_day_val = price_day
-                    quote_fx = fx_rate_on_or_before(meta.quote_currency, price_day)
+                    quote_fx = fx.rate(meta.quote_currency, price_day)
+                    if not fx.has_rate_on_or_before(meta.quote_currency, price_day):
+                        fx_missing_by_asset[aid].add(fx.series_currency(meta.quote_currency) or meta.quote_currency)
                     if quote_fx is not None:
                         market_price = latest_close * quote_fx
                         price_fallback = None
-                    else:
-                        fx_missing_by_asset[aid].add(meta.quote_currency)
                 missing_ccys = sorted(fx_missing_by_asset.get(aid, ()))
                 market_value = qty * market_price
                 cost_basis = qty * avg_cost

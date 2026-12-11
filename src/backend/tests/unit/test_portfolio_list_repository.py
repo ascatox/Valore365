@@ -47,7 +47,7 @@ class _Conn:
             cutoff = params.get("max_trade_day")
             return _Result([
                 r for r in self.fx
-                if r["from_ccy"] in froms and r["to_ccy"] in tos and r["price_date"] <= cutoff
+                if r["from_ccy"] in froms and r["to_ccy"] in tos and (cutoff is None or r["price_date"] <= cutoff)
             ])
 
         raise AssertionError(f"unexpected query: {sql}")

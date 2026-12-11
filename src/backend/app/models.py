@@ -321,7 +321,8 @@ class Position(BaseModel):
     # cost (no price, or no FX rate for the quote currency): P/L is then 0.
     price_fallback: Literal['avg_cost'] | None = None
     # A needed FX rate (quote currency, or the currency of a trade for the cost
-    # basis) was missing and 1.0 was used / the price fell back.
+    # basis) had no rate on or before its date: the earliest stored rate was
+    # used, or, with no series at all, 1.0 (cost basis) / the avg cost (price).
     fx_missing: bool = False
     fx_missing_currencies: list[str] = Field(default_factory=list)
 
@@ -346,9 +347,10 @@ class PortfolioSummary(BaseModel):
     day_change: float = 0.0
     day_change_pct: float = 0.0
     cash_balance: float = 0.0
-    # TASK-47: currencies whose FX rate was missing (cash movements converted
-    # at 1.0, positions valued at avg cost / cost basis at 1.0) and the
-    # positions whose price fell back to the average cost.
+    # TASK-47: currencies whose FX rate was missing on the date needed (the
+    # earliest stored rate was used; with no series at all cash movements are
+    # converted at 1.0, positions valued at avg cost / cost basis at 1.0) and
+    # the positions whose price fell back to the average cost.
     fx_missing_currencies: list[str] = Field(default_factory=list)
     price_fallback_symbols: list[str] = Field(default_factory=list)
     # TASK-53: positions whose price is stale (see Position.stale_reason).
@@ -840,7 +842,8 @@ class CashBalanceResponse(BaseModel):
     total_cash: float
     currency_breakdown: list[CashCurrencyBreakdown]
     recent_movements: list[TransactionListItem]
-    # TASK-47: currencies converted at 1.0 for lack of a trade-date FX rate.
+    # TASK-47: currencies with no FX rate on or before a movement's trade date
+    # (converted at the earliest stored rate, or at 1.0 with no series at all).
     fx_missing_currencies: list[str] = Field(default_factory=list)
     # TASK-49: same cash model as the performance (see CASH_MODEL_NOTE).
     implicit_contributions_total: float = 0.0
