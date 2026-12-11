@@ -76,6 +76,7 @@ def test_legacy_keys_unchanged_and_mwr_fields_added_with_one_call_per_period():
         "start_date": "2026-10-04", "end_date": "2026-11-04", "period_days": 31,
         "twr_start_date": "2026-10-04", "twr_end_date": "2026-11-04",
         "mwr_start_date": "2026-10-04", "mwr_end_date": "2026-11-04",
+        "twr_period_days": 31, "mwr_period_days": 31,
     }
     assert out["calculation_windows"]["1y"]["mwr_start_date"] == "2025-11-05"
     note = out["performance_note"]
@@ -278,3 +279,23 @@ def test_rest_performance_endpoints_report_null_mwr_on_empty_portfolios(monkeypa
             assert summary.status_code == 200, summary.text
             assert summary.json()["twr"]["twr_pct"] is None
             assert summary.json()["mwr"]["mwr_pct"] is None
+
+
+def test_calculation_windows_report_the_effective_twr_and_mwr_days(monkeypatch):
+    # Value 0 at the start of every window, first deposit 10 days ago: TWR and
+    # MWR start on the deposit (AUDIT-F2), so their own day counts are 10 while
+    # the requested window keeps its period_days.
+    monkeypatch.setattr(performance_module, "date", _FixedDate)
+    d = lambda n: TODAY - timedelta(days=n)  # noqa: E731
+    repo = _FakeRepo(values={1: {d(10): 1000.0, d(0): 1050.0}}, cashflows={1: [_cf(d(10), "deposit", 1000.0)]})
+    service = PerformanceService(repo)
+
+    out = copilot_tools._get_performance({}, repo, service, 1, "u")
+
+    for p in PERIODS:
+        window = out["calculation_windows"][p]
+        ps = service.get_performance_summary(1, "u", p)
+        assert window["period_days"] == ps.period_days > 10
+        assert window["twr_period_days"] == ps.twr.period_days == 10
+        assert window["mwr_period_days"] == ps.mwr.period_days == 10
+        assert window["twr_start_date"] == window["mwr_start_date"] == d(10).isoformat()

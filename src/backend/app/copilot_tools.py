@@ -716,7 +716,7 @@ PERFORMANCE_NOTE = (
     "sono inclusi nel valore iniziale. Gli apporti impliciti sono trattati come versamenti esterni. "
     "Per piu' portafogli il calcolo avviene sui valori e flussi combinati, non come media dei singoli. "
     "mwr_null_reason spiega un MWR nullo ('non_convergente', 'non_calcolabile', 'errore_calcolo'); "
-    "calculation_windows riporta le finestre effettive di TWR e MWR."
+    "calculation_windows riporta le finestre effettive di TWR e MWR (date e giorni)."
 )
 
 
@@ -779,6 +779,11 @@ def _get_performance(
             "twr_end_date": getattr(twr, "end_date", None),
             "mwr_start_date": getattr(mwr, "start_date", None),
             "mwr_end_date": getattr(mwr, "end_date", None),
+            # period_days is the requested window; TWR and MWR move their start
+            # to the first positive flow when the start value is 0 (AUDIT-F2),
+            # so their own day counts can be shorter.
+            "twr_period_days": getattr(twr, "period_days", None),
+            "mwr_period_days": getattr(mwr, "period_days", None),
         }
     result["implicit_contributions_eur"] = implicit
     result["implicit_contributions_note"] = (

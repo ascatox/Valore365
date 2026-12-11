@@ -7,7 +7,7 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date, timedelta
-from math import isfinite, sqrt
+from math import exp, expm1, isfinite, log1p, sqrt
 
 from ..models import (
     DrawdownPoint,
@@ -56,6 +56,29 @@ class _ExternalFlow:
     date: str
     side: str
     amount: float
+
+
+# Continuous-rate fallback of the IRR search (_solve_irr_continuous): the
+# log growth over the flows' span (capped at one year) is searched in
+# [-_IRR_LOG_GROWTH_LIMIT, +_IRR_LOG_GROWTH_LIMIT], so delta = ln(1 + r) covers
+# [-25, 25] on windows of a year or more and any realistic period return on
+# shorter ones (a +5% week is delta ~ 2.5, r ~ 1170% a year).
+_IRR_LOG_GROWTH_LIMIT = 25.0
+# |delta| * span_years above this would overflow exp() in the conversions.
+_IRR_MAX_LOG_GROWTH = 700.0
+
+
+def _irr_log_growth_grid() -> tuple[float, ...]:
+    """Non-negative grid of log growth values, dense near 0 (~430 points)."""
+    grid: list[float] = []
+    for lo, hi, step in ((0.0, 0.5, 0.005), (0.5, 3.0, 0.025), (3.0, _IRR_LOG_GROWTH_LIMIT, 0.1)):
+        n = int(round((hi - lo) / step))
+        grid.extend(lo + step * i for i in range(n))
+    grid.append(_IRR_LOG_GROWTH_LIMIT)
+    return tuple(grid)
+
+
+_IRR_LOG_GROWTH_GRID = _irr_log_growth_grid()
 
 
 _PERIOD_TO_DAYS: dict[str, int] = {
@@ -255,6 +278,53 @@ class PerformanceService:
             cursor += timedelta(days=step)
         return days
 
+    # --- TWR return of one day / one subperiod ---
+    #
+    # r_t = (V_t - V_{t-1} - CF_t) / max(V_{t-1}, CF_t) for V_{t-1} > 0, with CF_t
+    # the day's net external flow (+ = money in, end of day). When V_{t-1} >= CF_t
+    # (every outflow, every day without flows, every ordinary deposit) this is the
+    # plain (V_t - V_{t-1} - CF_t) / V_{t-1}. The floor only matters when a large
+    # inflow lands on a tiny residual balance (a few euros left after a
+    # withdrawal): the intraday gain of the new money is then measured on the
+    # money itself, not on the residual (15 EUR / 0.56 EUR would read +2700%).
+
+    @staticmethod
+    def _daily_twr_return(prev_value: float, curr_value: float, cf_amount: float) -> float:
+        """Daily TWR return, 0 when there is no value to start from (V_{t-1} <= 0)."""
+        if prev_value <= 0:
+            return 0.0
+        return (curr_value - prev_value - cf_amount) / max(prev_value, cf_amount)
+
+    @staticmethod
+    def _twr_flow_day_growth(
+        start_value: float, value_before: float | None, end_value: float, cf_amount: float
+    ) -> float:
+        """Growth factor of a TWR subperiod ending on a (flow) day d.
+
+        start_value is V_e of the previous event day (> 0), value_before V_{d-1}
+        and end_value V_d, which includes the flow cf_amount. Equal to the
+        product of the daily returns from e+1 to d: (V_{d-1} / V_e) * (1 + r_d).
+        With V_{d-1} >= cf_amount this is exactly (V_d - cf_amount) / V_e; the
+        day before is only read when the floor applies. Without a positive
+        V_{d-1} (missing prices, or not known) the subperiod keeps the plain
+        formula.
+        """
+        if value_before is not None and 0.0 < value_before < cf_amount:
+            return (value_before / start_value) * ((end_value - value_before) / cf_amount)
+        return 1.0 + (end_value - start_value - cf_amount) / start_value
+
+    @staticmethod
+    def _twr_valuation_days(start: date, end: date, flow_days) -> set[date]:
+        """Every valuation calculate_twr reads: start, end, the flow days of the
+        window and, for each flow day after start, the day before it."""
+        days = {start, end}
+        for d in flow_days:
+            if start <= d <= end:
+                days.add(d)
+                if d > start:
+                    days.add(d - timedelta(days=1))
+        return days
+
     def _get_cashflows_with_fallback(
         self,
         portfolio_id: PortfolioRef,
@@ -377,12 +447,13 @@ class PerformanceService:
             cashflow_by_day[day] = cashflow_by_day.get(day, 0.0) + float(cf.amount)
 
         # One valuation query for every day this calculation can touch: the start,
-        # the end, and every cashflow day in between (which covers both the
-        # subperiod loop below and the start day it may move to).
+        # the end, every cashflow day in between (the subperiod loop below and
+        # the start day it may move to) and the day before each of them (the
+        # denominator floor of _twr_flow_day_growth).
         values = self._values(
             portfolio_id,
             user_id,
-            {start, end} | {d for d in cashflow_by_day if start <= d <= end},
+            self._twr_valuation_days(start, end, cashflow_by_day),
             cache,
         )
 
@@ -420,8 +491,9 @@ class PerformanceService:
             end_value = values[day]
             cf_amount = cashflow_by_day.get(day, 0.0) if day in event_days else 0.0
             if subperiod_start_value > 0:
-                r_i = (end_value - subperiod_start_value - cf_amount) / subperiod_start_value
-                linked *= 1.0 + r_i
+                linked *= self._twr_flow_day_growth(
+                    subperiod_start_value, values.get(day - timedelta(days=1)), end_value, cf_amount
+                )
             subperiod_start_value = end_value
 
         twr = linked - 1.0
@@ -529,8 +601,8 @@ class PerformanceService:
                 converged=False,
             )
 
-        rate = self._solve_irr(flows)
-        if rate is None or not isfinite(rate):
+        irr = self._solve_irr_detailed(flows)
+        if irr is None:
             return MWRResult(
                 mwr_pct=None,
                 period_days=period_days,
@@ -538,6 +610,7 @@ class PerformanceService:
                 end_date=end.isoformat(),
                 converged=False,
             )
+        rate, log_rate = irr
 
         # Dense scan only here (not in the timeseries loops): the solver's
         # coarse probe misses close roots such as 10% / 20% (AUDIT-G1).
@@ -552,11 +625,13 @@ class PerformanceService:
         # Same convention as TWR: mwr_pct is the period return, the
         # annualized rate is exposed separately only for periods >= 1 year.
         mwr_ann: float | None = None
-        if period_days >= 365:
+        if period_days >= 365 and isfinite(rate):
             mwr_ann = round(rate * 100.0, 4)
 
         return MWRResult(
-            mwr_pct=self._annual_rate_to_cumulative_pct(rate, period_days),
+            # From the log rate: exact also when the annual rate is extreme
+            # (short windows, see _solve_irr_continuous).
+            mwr_pct=self._log_rate_to_cumulative_pct(log_rate, period_days),
             mwr_annualized_pct=mwr_ann,
             period_days=period_days,
             start_date=start.isoformat(),
@@ -581,14 +656,17 @@ class PerformanceService:
             portfolio_id, user_id, start, end, cache=cache
         )
         # Un'unica lettura dei valori per tutto il riepilogo: TWR e MWR li
-        # trovano gia' in cache. Il valore iniziale e' quello di fine giornata
-        # precedente a `start`, perche' i flussi della finestra includono il
-        # giorno `start` (get_external_cashflows e' inclusivo).
+        # trovano gia' in cache (anche il giorno prima di ogni flusso, che il
+        # TWR legge per il pavimento del denominatore). Il valore iniziale e'
+        # quello di fine giornata precedente a `start`, perche' i flussi della
+        # finestra includono il giorno `start` (get_external_cashflows e'
+        # inclusivo).
         before_start = start - timedelta(days=1)
+        flow_days = {date.fromisoformat(cf.date) for cf in cashflows}
         values = self._values(
             portfolio_id,
             user_id,
-            {before_start, start, end} | {date.fromisoformat(cf.date) for cf in cashflows},
+            {before_start} | flow_days | self._twr_valuation_days(start, end, flow_days),
             cache,
         )
 
@@ -668,8 +746,7 @@ class PerformanceService:
             curr_value = float(values.get(cursor, 0.0))
             cf_amount = float(cf_by_day.get(cursor, 0.0))
 
-            daily_return = (curr_value - prev_value - cf_amount) / prev_value if prev_value > 0 else 0.0
-            cumulative *= 1.0 + daily_return
+            cumulative *= 1.0 + self._daily_twr_return(prev_value, curr_value, cf_amount)
 
             points.append(
                 TWRTimeseriesPoint(
@@ -699,10 +776,26 @@ class PerformanceService:
             day = date.fromisoformat(cf.date)
             cf_by_day[day] = cf_by_day.get(day, 0.0) + float(cf.amount)
 
-        values = self._values(portfolio_id, user_id, self._days_between(start, end), cache)
+        # Base di partenza: il valore di fine giornata precedente a `start`, come
+        # initial_value di get_performance_summary (i flussi del giorno `start`
+        # sono contati sotto). Senza, in ogni finestra che non parte
+        # dall'inception l'intero patrimonio iniziale risultava guadagno. Un
+        # valore <= 0 (quotazioni mancanti) vale 0. Dall'inception la base e' 0
+        # per definizione (nessun movimento prima): niente lettura in piu',
+        # cosi' la valutazione resta condivisa con le altre serie.
+        before_start = start - timedelta(days=1)
+        from_inception = start <= self._inception_date(portfolio_id, user_id, cache)
+        values = self._values(
+            portfolio_id,
+            user_id,
+            set(self._days_between(start, end)) | (set() if from_inception else {before_start}),
+            cache,
+        )
+        baseline = 0.0 if from_inception else max(float(values[before_start]), 0.0)
 
         points: list[GainTimeseriesPoint] = []
-        cumulative_invested = 0.0
+        # net_invested_t = baseline + flussi netti da `start` (incluso) a t.
+        cumulative_invested = baseline
         cursor = start
         while cursor <= end:
             cumulative_invested += cf_by_day.get(cursor, 0.0)
@@ -739,74 +832,78 @@ class PerformanceService:
 
         # Pre-fetch all cashflows once (cash model, implicit contributions included)
         cashflows, _ = self._get_cashflows_with_fallback(portfolio_id, user_id, start, end, cache=cache)
-        # Same dates the cursor walk below visits, plus the tail point at 'end'.
-        values = self._values(
-            portfolio_id, user_id, set(self._days_between(start, end, step)) | {end}, cache
-        )
-        start_value = values[start]
-
-        # Pre-compute cashflow list with day offsets; flows dated on/before
-        # start are already inside start_value.
-        cf_entries: list[tuple[date, float, float]] = []  # (day, days_from_start, amount_investor)
+        net_by_day: dict[date, float] = {}
         for cf in cashflows:
             day = date.fromisoformat(cf.date)
-            if day <= start:
+            net_by_day[day] = net_by_day.get(day, 0.0) + float(cf.amount)
+        first_positive_cf_day = next(
+            (d for d in sorted(net_by_day) if start <= d <= end and net_by_day[d] > 0), None
+        )
+        # Same dates the cursor walk below visits, plus the tail point at 'end'
+        # and the day the MWR window may move to (one query either way).
+        values = self._values(
+            portfolio_id,
+            user_id,
+            set(self._days_between(start, end, step))
+            | {end}
+            | ({first_positive_cf_day} if first_positive_cf_day is not None else set()),
+            cache,
+        )
+
+        # Same window rule as calculate_mwr (AUDIT-F2): with nothing invested at
+        # the start, the MWR starts on the first day with a positive net flow,
+        # so each point compounds the rate over the invested days only and the
+        # last point equals calculate_mwr(start, end).
+        mwr_start = start
+        start_value = values[start]
+        if start_value <= 0 and first_positive_cf_day is not None:
+            mwr_start = first_positive_cf_day
+            start_value = values[mwr_start]
+
+        # Pre-compute cashflow list with day offsets; flows dated on/before
+        # the MWR start are already inside start_value.
+        cf_entries: list[tuple[date, float, float]] = []  # (day, days_from_mwr_start, amount_investor)
+        for cf in cashflows:
+            day = date.fromisoformat(cf.date)
+            if day <= mwr_start:
                 continue
-            days_offset = float((day - start).days)
+            days_offset = float((day - mwr_start).days)
             cf_entries.append((day, days_offset, -float(cf.amount)))
 
-        points: list[MWRTimeseriesPoint] = []
-        points.append(MWRTimeseriesPoint(date=start.isoformat(), cumulative_mwr_pct=0.0))
-
-        cursor = start + timedelta(days=step)
-        while cursor <= end:
-            cursor_days = float((cursor - start).days)
-            cursor_value = values[cursor]
-
-            # Build flows for start..cursor
+        def point_pct(cursor: date) -> float | None:
+            # Before (and on) the MWR start nothing is invested yet: 0, like the TWR series.
+            if cursor <= mwr_start:
+                return 0.0
+            cursor_days = float((cursor - mwr_start).days)
             flows: list[tuple[float, float]] = []
             if start_value != 0:
                 flows.append((0.0, -float(start_value)))
             for day, days_offset, inv_amount in cf_entries:
                 if day <= cursor:
                     flows.append((days_offset, inv_amount))
-            flows.append((cursor_days, float(cursor_value)))
+            flows.append((cursor_days, float(values[cursor])))
 
-            mwr_pct: float | None = None
-            if flows:
-                has_pos = any(cf > 0 for _, cf in flows)
-                has_neg = any(cf < 0 for _, cf in flows)
-                if has_pos and has_neg:
-                    rate = self._solve_irr(flows)
-                    if rate is not None and isfinite(rate):
-                        # Cumulative period return, comparable with the TWR series
-                        mwr_pct = self._annual_rate_to_cumulative_pct(rate, cursor_days)
+            has_pos = any(cf > 0 for _, cf in flows)
+            has_neg = any(cf < 0 for _, cf in flows)
+            if not (has_pos and has_neg):
+                return None
+            irr = self._solve_irr_detailed(flows)
+            if irr is None:
+                return None
+            # Cumulative period return, comparable with the TWR series
+            return self._log_rate_to_cumulative_pct(irr[1], cursor_days)
 
-            points.append(MWRTimeseriesPoint(date=cursor.isoformat(), cumulative_mwr_pct=mwr_pct))
+        points: list[MWRTimeseriesPoint] = []
+        points.append(MWRTimeseriesPoint(date=start.isoformat(), cumulative_mwr_pct=0.0))
+
+        cursor = start + timedelta(days=step)
+        while cursor <= end:
+            points.append(MWRTimeseriesPoint(date=cursor.isoformat(), cumulative_mwr_pct=point_pct(cursor)))
             cursor += timedelta(days=step)
 
         # Ensure the last point is exactly 'end' if we didn't land on it
         if points[-1].date != end.isoformat():
-            cursor_days = float((end - start).days)
-            end_value = values[end]
-            flows = []
-            if start_value != 0:
-                flows.append((0.0, -float(start_value)))
-            for day, days_offset, inv_amount in cf_entries:
-                if day <= end:
-                    flows.append((days_offset, inv_amount))
-            flows.append((cursor_days, float(end_value)))
-
-            mwr_pct = None
-            if flows:
-                has_pos = any(cf > 0 for _, cf in flows)
-                has_neg = any(cf < 0 for _, cf in flows)
-                if has_pos and has_neg:
-                    rate = self._solve_irr(flows)
-                    if rate is not None and isfinite(rate):
-                        mwr_pct = self._annual_rate_to_cumulative_pct(rate, cursor_days)
-
-            points.append(MWRTimeseriesPoint(date=end.isoformat(), cumulative_mwr_pct=mwr_pct))
+            points.append(MWRTimeseriesPoint(date=end.isoformat(), cumulative_mwr_pct=point_pct(end)))
 
         return points
 
@@ -857,11 +954,7 @@ class PerformanceService:
             curr_value = values[cursor]
             cf_amount = float(cf_by_day.get(cursor, 0.0))
 
-            if prev_value > 0:
-                daily_return = (curr_value - prev_value - cf_amount) / prev_value
-            else:
-                daily_return = 0.0
-            cumulative *= 1.0 + daily_return
+            cumulative *= 1.0 + self._daily_twr_return(prev_value, curr_value, cf_amount)
 
             daily_series.append({'date': cursor, 'cumulative_twr': cumulative, 'portfolio_value': curr_value})
 
@@ -1006,6 +1099,12 @@ class PerformanceService:
         flows_sorted = sorted(flows, key=lambda cf: cf.date)
         flow_idx = 0
         net_invested_at_year_start = 0.0
+        # Giorni con flusso netto positivo, per la regola AUDIT-F2 dell'MWR.
+        net_flow_by_day: dict[date, float] = {}
+        for cf in flows:
+            d = date.fromisoformat(cf.date)
+            net_flow_by_day[d] = net_flow_by_day.get(d, 0.0) + float(cf.amount)
+        positive_flow_days = sorted(d for d, amount in net_flow_by_day.items() if amount > 0)
 
         rows: list[YearlyPerformanceRow] = []
 
@@ -1049,14 +1148,27 @@ class PerformanceService:
             # indispensabile perché calculate_mwr non ne ha uno (filtra solo
             # day <= start), quindi passargli i flussi non tagliati
             # includerebbe anche flussi futuri.
+            # Stessa regola di finestra di calculate_mwr (AUDIT-F2): con valore
+            # iniziale <= 0 l'MWR parte dal primo giorno con flusso netto
+            # positivo, cosi' il rendimento di periodo copre solo i giorni
+            # investiti (non capitalizza il tasso annuo sui giorni vuoti).
+            mwr_start = y_start
+            mwr_start_value = float(value_by_day[y_start])
+            if mwr_start_value <= 0:
+                first_positive = next((d for d in positive_flow_days if y_start <= d <= y_end), None)
+                if first_positive is not None:
+                    mwr_start = first_positive
+                    mwr_start_value = float(value_by_day[mwr_start])
+            mwr_days = max((y_end - mwr_start).days, 1)
+
             f: list[tuple[float, float]] = []
-            if value_by_day[y_start] != 0:
-                f.append((0.0, -float(value_by_day[y_start])))
+            if mwr_start_value != 0:
+                f.append((0.0, -mwr_start_value))
             for cf in flows:
                 d = date.fromisoformat(cf.date)
-                if y_start < d <= y_end:
-                    f.append((float((d - y_start).days), -float(cf.amount)))
-            f.append((float((y_end - y_start).days), float(value_by_day[y_end])))
+                if mwr_start < d <= y_end:
+                    f.append((float((d - mwr_start).days), -float(cf.amount)))
+            f.append((float((y_end - mwr_start).days), float(value_by_day[y_end])))
 
             has_pos = any(cf > 0 for _, cf in f)
             has_neg = any(cf < 0 for _, cf in f)
@@ -1065,11 +1177,12 @@ class PerformanceService:
             mwr_annualized_pct: float | None = None
             converged = False
             if has_pos and has_neg:
-                rate = self._solve_irr(f)
-                if rate is not None and isfinite(rate):
+                irr = self._solve_irr_detailed(f)
+                if irr is not None:
+                    rate, log_rate = irr
                     converged = True
-                    mwr_pct = self._annual_rate_to_cumulative_pct(rate, period_days)
-                    if period_days >= 365:
+                    mwr_pct = self._log_rate_to_cumulative_pct(log_rate, mwr_days)
+                    if mwr_days >= 365 and isfinite(rate):
                         mwr_annualized_pct = round(rate * 100.0, 4)
 
             rows.append(YearlyPerformanceRow(
@@ -1316,8 +1429,21 @@ class PerformanceService:
     @staticmethod
     def _annual_rate_to_cumulative_pct(rate: float, elapsed_days: float) -> float:
         """Convert an annualized IRR into the cumulative return (%) over the
-        elapsed period, using the same ACT/365 day count as the solver."""
-        return round(((1.0 + rate) ** (float(elapsed_days) / 365.0) - 1.0) * 100.0, 4)
+        elapsed period, using the same ACT/365 day count as the solver.
+
+        Computed as expm1(log1p(rate) * days / 365): exact also for the extreme
+        annual rates of short windows (a +5% week is ~ +1170% a year, a -2% day
+        ~ -99.94%), where (1 + rate) ** t loses the digits that matter.
+        """
+        if rate <= -1.0:
+            return -100.0
+        return PerformanceService._log_rate_to_cumulative_pct(log1p(rate), elapsed_days)
+
+    @staticmethod
+    def _log_rate_to_cumulative_pct(log_rate: float, elapsed_days: float) -> float:
+        """Cumulative return (%) over elapsed_days of the continuously
+        compounded annual rate log_rate = ln(1 + annual rate), ACT/365."""
+        return round(expm1(log_rate * float(elapsed_days) / 365.0) * 100.0, 4)
 
     @staticmethod
     def _irr_root_count(flows: list[tuple[float, float]], low: float = -0.99, high: float = 10.0) -> int:
@@ -1356,6 +1482,111 @@ class PerformanceService:
         return roots
 
     def _solve_irr(self, flows: list[tuple[float, float]]) -> float | None:
+        """Annual IRR (ACT/365) of investor-perspective (days, amount) flows.
+
+        None when no root is found or the rate is not representable.
+        """
+        irr = self._solve_irr_detailed(flows)
+        if irr is None or not isfinite(irr[0]):
+            return None
+        return irr[0]
+
+    def _solve_irr_detailed(self, flows: list[tuple[float, float]]) -> tuple[float, float] | None:
+        """(annual rate r, continuous rate ln(1 + r)) of the IRR, or None.
+
+        The search in [-99%, +1000%] a year (_solve_irr_in_band) runs first and,
+        when it finds a root, decides alone: results are unchanged wherever it
+        worked. Only without a root there, the search continues in continuous
+        rate space (_solve_irr_continuous): short windows have annualized rates
+        far outside that band (+5% in a week is ~ +1170% a year, -2% in a day
+        ~ -99.94%), which used to leave the MWR null. The continuous rate is
+        what the period return is computed from, so it stays exact even where
+        the annual rate is ~ -100% or overflows (r is then inf).
+        """
+        rate = self._solve_irr_in_band(flows)
+        if rate is not None and isfinite(rate) and rate > -1.0:
+            return rate, log1p(rate)
+        log_rate = self._solve_irr_continuous(flows)
+        if log_rate is None:
+            return None
+        try:
+            rate = expm1(log_rate)
+        except OverflowError:
+            rate = float('inf')
+        return rate, log_rate
+
+    @staticmethod
+    def _solve_irr_continuous(flows: list[tuple[float, float]]) -> float | None:
+        """Root of NPV(delta) = sum(cf * exp(-delta * days / 365)) in delta = ln(1 + r).
+
+        delta is searched as log growth over the flows' span (capped at one
+        year), u = delta * min(span_years, 1), in [-25, 25]: delta in [-25, 25]
+        for windows of a year or more, any period return between ~ -100% and
+        e**25 on shorter ones. The grid walks outwards from delta = 0, so the
+        bracket closest to 0 wins; non-finite NPV values are skipped. The
+        bracket is bisected in delta.
+        """
+        span_years = max((days for days, _ in flows), default=0.0) / 365.0
+        if span_years <= 0:
+            return None
+        scale = min(span_years, 1.0)
+
+        def npv(delta: float) -> float:
+            total = 0.0
+            try:
+                for days, cf in flows:
+                    total += cf * exp(-delta * days / 365.0)
+            except OverflowError:
+                return float('nan')
+            return total
+
+        def bisect(lo: float, f_lo: float, hi: float) -> float | None:
+            for _ in range(200):
+                mid = (lo + hi) / 2.0
+                f_mid = npv(mid)
+                if not isfinite(f_mid):
+                    return None
+                if f_mid == 0.0 or abs(hi - lo) <= 1e-13 * max(1.0, abs(mid)):
+                    return mid
+                if (f_lo < 0.0) == (f_mid < 0.0):
+                    lo, f_lo = mid, f_mid
+                else:
+                    hi = mid
+            return (lo + hi) / 2.0
+
+        f0 = npv(0.0)
+        if not isfinite(f0):
+            return None
+        if f0 == 0.0:
+            return 0.0
+
+        def first_root() -> float | None:
+            # Last finite point on each side: (delta, npv).
+            last = {1.0: (0.0, f0), -1.0: (0.0, f0)}
+            for u in _IRR_LOG_GROWTH_GRID[1:]:
+                for side in (1.0, -1.0):
+                    delta = side * u / scale
+                    f = npv(delta)
+                    if not isfinite(f):
+                        continue
+                    if f == 0.0:
+                        return delta
+                    prev_delta, prev_f = last[side]
+                    if (prev_f < 0.0) != (f < 0.0):
+                        return bisect(prev_delta, prev_f, delta)
+                    last[side] = (delta, f)
+            return None
+
+        root = first_root()
+        if root is None or not isfinite(root):
+            return None
+        # The period return exp(delta * span) - 1 must stay representable.
+        if abs(root) * span_years > _IRR_MAX_LOG_GROWTH:
+            return None
+        return root
+
+    def _solve_irr_in_band(self, flows: list[tuple[float, float]]) -> float | None:
+        """IRR search on the annual rate in [-0.99, 10] (the original solver)."""
         def npv(rate: float) -> float:
             if rate <= -0.999999:
                 return float('inf')

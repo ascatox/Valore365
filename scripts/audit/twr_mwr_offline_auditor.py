@@ -5,15 +5,21 @@ Standalone (standard library only, no app imports). Reads the JSON produced by
 ``build_performance_audit_export`` / the MCP tool ``get_aggregate_performance_audit``
 (from a file path or stdin), recomputes:
 
-- TWR: product of the sub-period returns between consecutive flow dates,
-  r_i = (V_i - V_{i-1} - CF_i) / V_{i-1}, using ``valuation_on_flow_dates``
-  (end-of-day values) and the net flows of ``net_flows_by_date`` with
-  ``in_twr_mwr`` true. Flows on the start day are inside the start value.
-  Like the service, when the start value is <= 0 the chain starts on the
-  first day with a positive net flow.
+- TWR: product of the sub-period growth factors between consecutive flow
+  dates, using ``valuation_on_flow_dates`` (end-of-day values) and the net
+  flows of ``net_flows_by_date`` with ``in_twr_mwr`` true. Flows on the start
+  day are inside the start value. A sub-period from flow day e to flow day d
+  grows by (V_{d-1} / V_e) * (1 + r_d), r_d = (V_d - V_{d-1} - CF_d) /
+  max(V_{d-1}, CF_d) (denominator floor for a large inflow on a tiny residual
+  balance); with V_{d-1} >= CF_d, or without the valuation of d - 1 in the
+  export, it is the plain (V_d - V_e - CF_d) / V_e. Like the service, when the
+  start value is <= 0 the chain starts on the first day with a positive net
+  flow.
 - XIRR: own bisection on the NPV, ACT/365, investor perspective
   (-start value, -deposits, +withdrawals, +end value), converted into the
-  period return (1 + r) ** (days / 365) - 1.
+  period return (1 + r) ** (days / 365) - 1, on the same window as the TWR.
+  Without a root among the annual rates of the grid (short windows), the
+  search continues on the continuous rate delta = ln(1 + r).
 
 It prints a comparison table against ``service_results`` (deltas in
 percentage points and the NPV residual of both rates), flags possible
@@ -60,10 +66,14 @@ _d = _offline._d
 valuations = _offline.valuations
 net_flows = _offline.net_flows
 compute_twr = _offline.compute_twr
+xirr_start = _offline.xirr_start
 xirr_cashflows = _offline.xirr_cashflows
 npv = _offline.npv
+npv_log = _offline.npv_log
 rate_grid = _offline.rate_grid
+log_rate_grid = _offline.log_rate_grid
 find_brackets = _offline.find_brackets
+find_log_root = _offline.find_log_root
 bisect = _offline.bisect
 compute_xirr = _offline.compute_xirr
 service_rate_from_mwr_pct = _offline.service_rate_from_mwr_pct

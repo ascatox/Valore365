@@ -150,6 +150,65 @@ differiscono di un giorno di mercato. Resta documentato e invariato; `calculatio
 giornata e non ci sono timestamp intraday: tutti i flussi di un giorno sono trattati come avvenuti a
 fine giornata. La convenzione è esplicitata in `performance_note` e `valuation_method`.
 
+## Correzioni successive (dicembre 2026)
+
+### AUDIT-S1 — MWR nullo nelle finestre brevi (limite del solver)
+
+- **Causa.** `_solve_irr` cercava il tasso annuo solo in [−99%, +1000%]. Nelle finestre brevi il tasso
+  annualizzato esce dalla banda anche con rendimenti normali: +5% in una settimana ≈ +1170% annuo,
+  −2% in un giorno ≈ −99,94% annuo. `calculate_mwr` dava `mwr_pct = null` / `converged = false`, la
+  serie MWR perdeva i primi punti e le righe annuali di pochi giorni potevano essere nulle.
+- **Correzione.** La ricerca nella banda resta invariata e decide da sola quando trova una radice. Solo
+  se non la trova, `_solve_irr_continuous` cerca sul tasso continuo `δ = ln(1 + r)`
+  (`NPV(δ) = Σ cf · e^(−δ·giorni/365)`), con la crescita logaritmica sull'arco dei flussi (al massimo un
+  anno) in [−25, 25], dalla parentesi più vicina a 0, poi bisezione in `δ`. Il rendimento di periodo è
+  `e^(δ·giorni/365) − 1`, esatto anche quando il tasso annuo arrotonda a −100%.
+  `_annual_rate_to_cumulative_pct` usa `expm1(log1p(r)·giorni/365)`. `_irr_root_count` non cambia.
+  L'auditor offline estende la ricerca allo stesso modo.
+- **Test.** `test_s_*` in `test_performance_golden_audit.py` (un flusso: `mwr_pct = V_fine/V_inizio − 1`
+  entro 1e-4 pp). Aggiornato
+  `test_performance_service.py::test_yearly_mwr_of_a_short_year_with_a_large_return_converges`, che
+  fissava il vecchio `null` (+40% in 41 giorni).
+
+### AUDIT-T1 — TWR esploso su un residuo minimo seguito da un grande afflusso
+
+- **Causa.** `r_t = (V_t − V_{t−1} − CF_t) / V_{t−1}`. Con pochi centesimi rimasti dopo un prelievo e un
+  grande apporto il giorno dopo, il guadagno intraday del nuovo denaro era diviso per il residuo:
+  15 € / 0,56 € = +2700% in un giorno.
+- **Correzione.** Per `V_{t−1} > 0`, `r_t = (V_t − V_{t−1} − CF_t) / max(V_{t−1}, CF_t)`, con `CF_t` il
+  flusso netto del giorno (+ = entrata). Con `V_{t−1} ≥ CF_t` (ogni uscita, ogni giorno senza flussi, ogni
+  versamento ordinario) la formula è quella di prima. La regola vale in `get_twr_timeseries`,
+  `_build_monthly_returns` e `calculate_twr`. In quest'ultimo il sottoperiodo dal giorno di evento `e` al
+  giorno di flusso `d` cresce di `(V_{d−1}/V_e)·(1 + r_d)`, con le valorizzazioni di `d − 1` lette nella
+  stessa query. L'export diagnostico riporta anche le valorizzazioni di `d − 1`. Senza di esse l'auditor
+  offline usa la formula precedente. `calculate_mwr` non cambia.
+- **Test.** `test_r_residual_balance_does_not_explode_the_twr` (TWR = ultimo punto della serie
+  giornaliera), `test_residual_balance_export_carries_the_day_before_and_auditor_agrees`.
+
+### AUDIT-F2b — Serie MWR e MWR annuale senza la regola di finestra di `calculate_mwr`
+
+- **Causa.** `get_mwr_timeseries` e l'MWR di `get_yearly_returns` non spostavano l'inizio al primo flusso
+  positivo quando il valore iniziale è ≤ 0, e capitalizzavano il tasso anche sui giorni vuoti. Esempio:
+  anno che parte da 0, versamento il 1° luglio, +10% al 31 dicembre: MWR annuale ≈ 20,9% invece di 10%;
+  l'ultimo punto del grafico MWR differiva dal KPI.
+- **Correzione.** Stessa regola di AUDIT-F2. I punti della serie prima dell'inizio effettivo valgono 0,
+  come nella serie TWR. La riga annuale conserva le proprie date; i giorni per il rendimento di periodo e
+  la soglia dei 365 giorni dell'annualizzato partono dall'inizio effettivo. Anche l'XIRR dell'auditor
+  offline usa la stessa finestra. `calculation_windows` espone `twr_period_days` / `mwr_period_days`.
+- **Test.** `test_mwr_timeseries_last_point_matches_calculate_mwr_with_zero_start_value` (anche con
+  campionamento settimanale), `test_yearly_mwr_starts_on_the_first_deposit_when_the_year_opens_at_zero`,
+  `test_calculation_windows_report_the_effective_twr_and_mwr_days`.
+
+### AUDIT-GAIN1 — Serie del guadagno con il valore iniziale contato come guadagno
+
+- **Causa.** `get_gain_timeseries` partiva da un investito netto di 0 e sommava solo i flussi della
+  finestra. Per ogni periodo diverso da `all` il guadagno era quasi l'intero valore del portafoglio.
+- **Correzione.** La base è il valore di fine giornata di `start − 1`, come `initial_value` del
+  riepilogo; vale 0 se è ≤ 0. `net_invested_t` = base + flussi netti da `start` (incluso) a `t`. Una
+  finestra che parte dall'inception non cambia. AUDIT-W1 resta invariato.
+- **Test.** `test_gain_timeseries_last_point_matches_the_summary_gain`,
+  `test_gain_timeseries_first_point_of_a_mid_history_window_is_the_days_change`.
+
 ## Verifiche senza anomalie
 
 | Caso | Esito |

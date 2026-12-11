@@ -25,7 +25,10 @@ from typing import Any
 from .performance_service import IMPLICIT_CONTRIBUTION, PerformanceService
 
 MAX_AUDIT_FLOWS = 500
-VALUATION_METHOD = "end_of_day; flows on start day included in start value; ACT/365"
+VALUATION_METHOD = (
+    "end_of_day; flows on start day included in start value; ACT/365; "
+    "TWR flow-day return over max(value of the day before, net inflow)"
+)
 IMPLICIT_REASON = "cash_shortfall_end_of_day"
 _AMOUNT_TOL = 1e-6
 
@@ -164,9 +167,13 @@ def build_performance_audit_export(
 
     before_start = start - timedelta(days=1)
     flow_days = {date.fromisoformat(d) for d in net_by_date}
+    # Every day TWR reads: start, end, the flow days and the day before each
+    # flow day after start (the denominator floor max(V(d-1), CF_d), which the
+    # offline auditor needs to recompute the TWR).
+    twr_days = perf._twr_valuation_days(start, end, flow_days)
     # Same dates get_performance_summary reads: served by the shared cache.
-    values = perf._values(ref, user_id, {before_start, start, end} | flow_days, cache)
-    valuation_dates = sorted({start, end} | flow_days)
+    values = perf._values(ref, user_id, {before_start} | flow_days | twr_days, cache)
+    valuation_dates = sorted(flow_days | twr_days)
     valuation_on_flow_dates = [
         {"date": d.isoformat(), "value_eur": float(values[d]) if values.get(d) is not None else None}
         for d in valuation_dates
