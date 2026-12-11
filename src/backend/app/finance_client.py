@@ -91,12 +91,20 @@ class ProviderQuote:
 
 @dataclass
 class ProviderDailyBar:
+    """One daily session. ``open/high/low/close`` are traded prices, adjusted
+    for splits but not for dividends: portfolios are valued with ``close`` and
+    dividends are recorded as cash transactions, so a dividend-adjusted close
+    would count them twice. ``adj_close`` is the provider's dividend-adjusted
+    close when it has one (Yahoo), kept apart for total-return uses; None
+    otherwise (TwelveData)."""
+
     day: date
     open: float
     high: float
     low: float
     close: float
     volume: float | None
+    adj_close: float | None = None
 
 
 @dataclass
@@ -1027,6 +1035,20 @@ class YahooFinanceClient:
         timezone: str = DEFAULT_TIMEZONE,
         order: str = DEFAULT_ORDER,
     ) -> list[ProviderDailyBar]:
+        """Daily bars with raw prices: Yahoo's chart ``close`` and OHLC.
+
+        Yahoo's chart prices are already adjusted for splits but not for
+        dividends. They are stored as they are, unlike yfinance's
+        ``auto_adjust=True`` (OHLC scaled by adjclose/close): the app values
+        portfolios with the daily close and records dividends as cash
+        transactions, so a dividend-adjusted history would count every
+        dividend twice in TWR/MWR. It would also change after each ex-date,
+        leaving a step where a later backfill window starts, and the day
+        change would compare a raw quote with an adjusted previous close.
+        Yahoo's dividend-adjusted close goes in ``adj_close`` (the raw close
+        when Yahoo sends no adjclose series, as yfinance does; None when a
+        single row lacks it).
+        """
         # outputsize e timezone ignorati, come con yfinance: contano start/end.
         rows = self._daily_rows(
             symbol,
@@ -1037,30 +1059,22 @@ class YahooFinanceClient:
         )
         bars_by_day: dict[date, ProviderDailyBar] = {}
         # TASK-53: Yahoo serves sessions of thinly traded listings (e.g.
-        # XAD1.DE) with a close but null open/high/low or a missing adjclose.
+        # XAD1.DE) with a close but null open/high/low (and often no adjclose).
         # yfinance dropped those rows silently, so the stored history stopped
         # at the last "complete" day with no error. The close is the price
         # used everywhere: keep the row, fill the gaps from the close, log it.
         filled_days: list[date] = []
         dropped_days: list[date] = []
         for day, row in rows:
-            o, h, l, c, adj = row.open, row.high, row.low, row.close, row.adjclose
+            o, h, l, c = row.open, row.high, row.low, row.close
             if c is None or c == 0:
                 dropped_days.append(day)
                 continue
-            if o is None or h is None or l is None or adj is None:
+            if o is None or h is None or l is None:
                 filled_days.append(day)
-                if adj is None:
-                    adj = c
                 o = c if o is None else o
                 h = max(v for v in (h, o, c) if v is not None)
                 l = min(v for v in (l, o, c) if v is not None)
-            # auto_adjust=True di yfinance: OHLC rettificati per split e
-            # dividendi con il rapporto adjclose/close, volume invariato.
-            ratio = adj / c
-            o, h, l = o * ratio, h * ratio, l * ratio
-            if not (math.isfinite(o) and math.isfinite(h) and math.isfinite(l)):
-                continue
             # Riga successiva con la stessa data (riga "live" che Yahoo aggiunge
             # a mercato aperto) sostituisce la precedente, come fa yfinance.
             bars_by_day[day] = ProviderDailyBar(
@@ -1068,13 +1082,14 @@ class YahooFinanceClient:
                 open=o,
                 high=h,
                 low=l,
-                close=adj,
+                close=c,
                 # yfinance: Volume.fillna(0).astype(int64).
                 volume=float(int(row.volume)) if row.volume is not None else 0.0,
+                adj_close=row.adjclose,
             )
         if filled_days:
             logger.warning(
-                'daily_bars_partial_rows symbol=%s filled=%s days=%s (open/high/low/adjclose missing, filled from close)',
+                'daily_bars_partial_rows symbol=%s filled=%s days=%s (open/high/low missing, filled from close)',
                 symbol, len(filled_days), ','.join(d.isoformat() for d in filled_days[-10:]),
             )
         dropped_days = [d for d in dropped_days if d not in bars_by_day]

@@ -1,4 +1,5 @@
 import logging
+import math
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
@@ -37,6 +38,18 @@ def _last_close(bars) -> float | None:
     if not bars:
         return None
     return max(bars, key=lambda b: b.day).close
+
+
+def _adj_close(bar) -> float | None:
+    """The bar's dividend-adjusted close when usable (positive, finite), else None.
+
+    Bars without the attribute (other providers, test doubles) write null.
+    """
+    value = getattr(bar, "adj_close", None)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    value = float(value)
+    return value if math.isfinite(value) and value > 0 else None
 
 
 @dataclass
@@ -145,6 +158,11 @@ class HistoricalIngestionService:
             key=lambda b: b.day,
         )
         rows: list[dict] = []
+        # The jump check against the previous close only logs a warning (above
+        # price_validation_max_daily_change_pct), it never rejects a bar. So a
+        # raw first bar that differs by a few percent from a stored
+        # reference_close written as a dividend-adjusted close (history stored
+        # before raw closes were kept) is saved, and overwrites that history.
         previous_close: float | None = reference_close
         adjusted = 0
         range_tolerance_pct = self.settings.price_validation_ohlc_range_tolerance_pct
@@ -173,8 +191,12 @@ class HistoricalIngestionService:
                 # Widen the range so stored bars are always OHLC-consistent.
                 "high": max(bar.high, bar.open, bar.close),
                 "low": min(bar.low, bar.open, bar.close),
+                # Raw (split-adjusted, not dividend-adjusted) close: the
+                # valuation price. Dividends are cash transactions.
                 "close": bar.close,
                 "volume": bar.volume,
+                # Provider's dividend-adjusted close, informational only.
+                "adj_close": _adj_close(bar),
             })
             previous_close = bar.close
         if adjusted:

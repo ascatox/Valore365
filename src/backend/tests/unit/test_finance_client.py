@@ -332,7 +332,13 @@ def test_market_quote_never_raises(sleeps):
     assert (quote.is_realtime, quote.is_fallback, quote.stale) == (False, True, True)
 
 
-def test_daily_bars_are_adjusted_for_splits_and_dividends_and_windowed():
+def test_daily_bars_store_raw_prices_with_the_adjusted_close_apart_and_windowed():
+    # Until this change the client mimicked yfinance auto_adjust=True: close =
+    # adjclose and OHLC scaled by adjclose/close (this test asserted 84.0 and
+    # 100*0.8). The app values portfolios with the daily close and records
+    # dividends as cash transactions, so the dividend-adjusted close counted
+    # every dividend twice: OHLC and close are now Yahoo's chart values
+    # (split-adjusted, not dividend-adjusted), adjclose goes in adj_close.
     rows = [
         # Before start_date: Yahoo gets a wider window, the client trims it.
         (_epoch("2026-10-20 09:30", "America/New_York"), 50.0, 51.0, 49.0, 50.0, 100, 49.0),
@@ -347,13 +353,10 @@ def test_daily_bars_are_adjusted_for_splits_and_dividends_and_windowed():
 
     assert [b.day for b in bars] == [date(2026, 10, 21), date(2026, 10, 22)]
     first = bars[0]
-    ratio = 84.0 / 105.0
-    assert first.open == pytest.approx(100.0 * ratio)
-    assert first.high == pytest.approx(110.0 * ratio)
-    assert first.low == pytest.approx(90.0 * ratio)
-    assert first.close == 84.0
+    assert (first.open, first.high, first.low, first.close) == (100.0, 110.0, 90.0, 105.0)
+    assert first.adj_close == 84.0
     assert first.volume == 1200.0
-    assert (bars[1].open, bars[1].close) == (106.0, 107.0)
+    assert (bars[1].open, bars[1].close, bars[1].adj_close) == (106.0, 107.0, 107.0)
 
     params = handler.requests[0].url.params
     assert params["interval"] == "1d"
@@ -427,6 +430,8 @@ def test_daily_bars_keep_sessions_with_close_but_no_ohlc_or_adjclose(caplog):
         (date(2026, 10, 29), 220.1), (date(2026, 10, 30), 220.8), (date(2026, 11, 2), 221.6),
     ]
     assert (bars[-1].open, bars[-1].high, bars[-1].low) == (221.6, 221.6, 221.6)
+    # No adjclose for that session: the adjusted close is unknown, not invented.
+    assert [b.adj_close for b in bars] == [220.1, 220.8, None]
     assert "daily_bars_partial_rows symbol=XAD1.DE filled=1 days=2026-11-02" in caplog.text
     assert "daily_bars_rows_without_close symbol=XAD1.DE dropped=1 days=2026-11-03" in caplog.text
 
@@ -437,6 +442,33 @@ def test_daily_bars_without_adjclose_use_raw_values():
     bars = _client(handler).get_daily_bars("EUNL.DE", start_date="2026-10-21", end_date="2026-10-23")
 
     assert [(b.open, b.close) for b in bars] == [(262.5, 262.77), (262.6, 258.45)]
+    # As yfinance: without the adjclose series the adjusted close is the close.
+    assert [b.adj_close for b in bars] == [262.77, 258.45]
+
+
+def test_daily_bars_keep_the_raw_close_across_an_ex_dividend_date(caplog):
+    # Distributing ETF going ex-dividend (0.50) on 2026-10-22: Yahoo's chart
+    # close shows the drop, adjclose scales the earlier sessions down. The
+    # stored close is the traded price on every day, so the dividend (recorded
+    # as a cash transaction) is not counted a second time in the price series.
+    rows = [
+        (_epoch("2026-10-20 09:00", "Europe/Berlin"), 50.1, 50.6, 49.9, 50.4, 1000, 49.9),
+        (_epoch("2026-10-21 09:00", "Europe/Berlin"), 50.4, 50.8, 50.2, 50.5, 1100, 50.0),
+        (_epoch("2026-10-22 09:00", "Europe/Berlin"), 50.0, 50.2, 49.8, 50.0, 1200, 50.0),
+        # Row with OHLC but a null adjclose: kept as is, nothing to fill.
+        (_epoch("2026-10-23 09:00", "Europe/Berlin"), 50.1, 50.3, 49.9, 50.2, 900, None),
+    ]
+    handler = _Recorder(_chart("IUSA.DE", rows, tz="Europe/Berlin", gmtoffset=7200, currency="EUR"))
+
+    with caplog.at_level(logging.INFO, logger="app.finance_client"):
+        bars = _client(handler).get_daily_bars("IUSA.DE", start_date="2026-10-20", end_date="2026-10-24")
+
+    assert [b.close for b in bars] == [50.4, 50.5, 50.0, 50.2]
+    assert [b.adj_close for b in bars] == [49.9, 50.0, 50.0, None]
+    assert [(b.open, b.high, b.low) for b in bars] == [
+        (50.1, 50.6, 49.9), (50.4, 50.8, 50.2), (50.0, 50.2, 49.8), (50.1, 50.3, 49.9),
+    ]
+    assert "daily_bars_partial_rows" not in caplog.text
 
 
 def test_daily_bars_keep_the_last_row_of_a_repeated_day():
