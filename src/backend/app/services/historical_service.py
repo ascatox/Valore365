@@ -10,6 +10,7 @@ from ..finance_client import is_unpriceable_on_yahoo, make_finance_client, resol
 from ..models import AssetProviderSymbolCreate, DailyBackfillItem, DailyBackfillResponse, FxBackfillItem
 from ..price_validation import validate_fx_rate, validate_price_bar
 from ..repository import PortfolioRepository
+from ..repository._fx import fx_series_needed
 from .market_hours import completed_sessions_after
 
 logger = logging.getLogger(__name__)
@@ -408,30 +409,41 @@ class HistoricalIngestionService:
                 context='single_asset',
             )
 
-            # FX rates if needed
+            # FX rates if needed: the series that converts the quote currency
+            # (GBX -> GBP series, none for GBX in a GBP portfolio).
             quote_ccys = self.repository.get_quote_currencies_for_assets([asset_id])
-            quote_ccy = quote_ccys.get(asset_id, '')
-            if quote_ccy and quote_ccy.upper() != base_currency.upper():
+            for fx_ccy in sorted(fx_series_needed([quote_ccys.get(asset_id)], base_currency)):
                 rates = client.get_daily_fx_rates(
-                    quote_ccy,
+                    fx_ccy,
                     base_currency,
                     outputsize=outputsize,
                     start_date=start_date.isoformat(),
                     end_date=end_date.isoformat(),
                 )
-                fx_rows = self._validate_fx_rows(rates, quote_ccy, base_currency, start_date, end_date)
+                fx_rows = self._validate_fx_rows(rates, fx_ccy, base_currency, start_date, end_date)
                 self.repository.batch_upsert_fx_rates_1d(
-                    from_ccy=quote_ccy,
+                    from_ccy=fx_ccy,
                     to_ccy=base_currency,
                     provider=provider,
                     rows=fx_rows,
                 )
                 logger.info(
                     'Single-asset FX backfill pair=%s/%s rates=%s',
-                    quote_ccy, base_currency, len(fx_rows),
+                    fx_ccy, base_currency, len(fx_rows),
                 )
         except Exception as exc:
             logger.error('Single-asset backfill failed asset_id=%s error=%s', asset_id, exc)
+
+    def _portfolio_trade_currencies(self, portfolio_id: int) -> list[str]:
+        """Trade currencies of the portfolio's transactions; [] for repositories without it."""
+        getter = getattr(self.repository, 'get_trade_currencies_for_portfolio', None)
+        if getter is None:
+            return []
+        try:
+            return [str(ccy) for ccy in (getter(portfolio_id) or []) if ccy]
+        except Exception as exc:
+            logger.warning('Unable to read trade currencies portfolio=%s error=%s', portfolio_id, exc)
+            return []
 
     def _previous_last_days(self, asset_ids: list[int]) -> dict[int, date]:
         """Latest stored bar date per asset (one query); {} for repositories without it."""
@@ -544,9 +556,15 @@ class HistoricalIngestionService:
                 provider, ','.join(a.provider_symbol for a in skipped),
             )
 
-        needed_fx = sorted({
-            ccy for ccy in quote_ccy_by_asset.values() if ccy and ccy.upper() != base_currency.upper()
-        })
+        # FX series to download, same window as the bars: quote currencies of
+        # the assets and trade currencies of the transactions (a trade-only
+        # currency would otherwise get just the last days of the daily sync),
+        # mapped to the series that converts them (GBX -> GBP, none for GBX
+        # in a GBP portfolio).
+        needed_fx = sorted(fx_series_needed(
+            [*quote_ccy_by_asset.values(), *self._portfolio_trade_currencies(portfolio_id)],
+            base_currency,
+        ))
 
         # Provider calls are network-bound and independent: run them
         # concurrently, then validate and write sequentially as before.

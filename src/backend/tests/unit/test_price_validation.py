@@ -125,6 +125,37 @@ class TestValidateFxRate:
         vr = validate_fx_rate(from_ccy="USD", to_ccy="EUR", price_date=date(2026, 3, 2), rate=0.00001, min_rate=0.0001)
         assert not vr.valid
 
+    # Default bounds: legitimate pairs far from 1 are accepted (the old
+    # 0.0001..10000 left IDR, VND... without a series), garbage is not.
+    def test_accept_idr_to_eur(self):
+        vr = validate_fx_rate(from_ccy="IDR", to_ccy="EUR", price_date=date(2026, 3, 2), rate=0.00006)
+        assert vr.valid
+
+    def test_accept_eur_to_idr(self):
+        vr = validate_fx_rate(from_ccy="EUR", to_ccy="IDR", price_date=date(2026, 3, 2), rate=17000.0)
+        assert vr.valid
+
+    def test_accept_vnd_both_ways(self):
+        assert validate_fx_rate(from_ccy="VND", to_ccy="EUR", price_date=date(2026, 3, 2), rate=0.000036).valid
+        assert validate_fx_rate(from_ccy="EUR", to_ccy="VND", price_date=date(2026, 3, 2), rate=27500.0).valid
+
+    def test_default_bounds_reject_garbage(self):
+        for rate in (1e-8, 1e8):
+            vr = validate_fx_rate(from_ccy="USD", to_ccy="EUR", price_date=date(2026, 3, 2), rate=rate)
+            assert not vr.valid, rate
+
+    def test_reject_non_finite_rates(self):
+        for rate in (float("nan"), float("inf"), float("-inf"), None, "abc"):
+            vr = validate_fx_rate(from_ccy="USD", to_ccy="EUR", price_date=date(2026, 3, 2), rate=rate)
+            assert not vr.valid, rate
+
+    def test_settings_defaults_match_the_absolute_bounds(self):
+        from app.config import Settings
+        from app.price_validation import FX_RATE_MAX, FX_RATE_MIN
+
+        assert Settings.model_fields["price_validation_fx_min_rate"].default == FX_RATE_MIN
+        assert Settings.model_fields["price_validation_fx_max_rate"].default == FX_RATE_MAX
+
 
 class TestCheckStaleness:
     def test_stale_warning_logged_once_per_price_date(self, caplog):

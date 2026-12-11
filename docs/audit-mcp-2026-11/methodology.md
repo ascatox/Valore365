@@ -311,19 +311,25 @@ non toglie punti.
   base). Se il proprietario tiene davvero conti multi-valuta, la valutazione corretta di un saldo
   estero è al cambio corrente: richiederebbe saldi per valuta anche nel modello della performance
   (fuori perimetro; oggi tutti i movimenti sono in EUR).
-- **Cambio mancante (non più silenzioso):** il calcolo non si interrompe (cambio 1,0) ma la valuta è
-  riportata in `fx_missing_currencies` di `CashBalanceResponse` e di `PortfolioSummary` (quest'ultimo
-  include anche le valute mancanti delle posizioni); un cambio esistente solo dopo la data del
-  movimento conta come mancante.
+- **Cambio mancante (non più silenzioso):** una sola regola per tutti i percorsi (`FxTable`,
+  `repository/_fx.py`): ultimo cambio ≤ data; per una data precedente all'inizio della serie, il
+  **primo cambio memorizzato** (non più 1,0). Solo una valuta **senza alcuna serie** usa la parità
+  (1,0; 0,01 per le unità minori) per la liquidità e il costo delle transazioni, e il costo medio per
+  prezzo e valorizzazione delle posizioni. Le unità minori (GBX, ILA, ZAC) usano la serie della
+  valuta principale × 0,01 (0,01 da solo in un portafoglio in quella valuta principale). Nei casi
+  di cambio approssimato (primo cambio o parità) la valuta è riportata in `fx_missing_currencies`
+  di `CashBalanceResponse` e di `PortfolioSummary` (quest'ultimo include anche le valute mancanti
+  delle posizioni).
 - **Prezzo di mercato delle posizioni:** ultima chiusura giornaliera × FX della valuta di quotazione
-  alla data del prezzo; `price_date` e `price_stale` esposti. Senza prezzo, o senza cambio della
-  valuta di quotazione, il prezzo resta il costo medio (P/L 0) ma ora è segnalato:
+  alla data del prezzo; `price_date` e `price_stale` esposti. Senza prezzo, o senza alcuna serie
+  della valuta di quotazione, il prezzo resta il costo medio (P/L 0) ma ora è segnalato:
   `Position.price_fallback = 'avg_cost'`, `Position.fx_missing` / `fx_missing_currencies` (anche per
-  il cambio mancante di una transazione nel costo medio, convertita a 1,0);
+  il cambio mancante di una transazione nel costo medio);
   `PortfolioSummary.price_fallback_symbols`. I tool `get_positions`, `get_portfolio_summary`,
   `get_cash_balance` (e gli aggregati `get_aggregate_summary` / `get_aggregate_positions`) espongono
   i campi e una `data_quality_note` in italiano solo quando c'è qualcosa da segnalare.
-  `quote_currency` dei listing `.L` da riconciliare (TASK-41).
+  `quote_currency` dei listing `.L` da riallineare alla valuta del provider con
+  `scripts/realign_quote_currency.py`, poi backfill giornaliero dei portafogli coinvolti (TASK-41).
 - **Freschezza dei prezzi e barre giornaliere (TASK-53):**
   - *Da dove arriva il prezzo:* `market_price` e `price_date` vengono dall'ultima barra di
     `price_bars_1d`; i `price_ticks` servono alla variazione giornaliera. Le barre erano scritte solo

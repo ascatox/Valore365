@@ -186,8 +186,10 @@ class Settings(BaseSettings):
     price_validation_max_ohlc_spread_pct: float = 100.0
     price_validation_ohlc_range_tolerance_pct: float = 2.0
     price_validation_stale_days: int = 5
-    price_validation_fx_min_rate: float = 0.0001
-    price_validation_fx_max_rate: float = 10000.0
+    # Absolute FX bounds (app.price_validation.FX_RATE_MIN / FX_RATE_MAX):
+    # IDR->EUR is ~0.00006 and EUR->IDR ~17000, the old 0.0001..10000 rejected them.
+    price_validation_fx_min_rate: float = 1e-7
+    price_validation_fx_max_rate: float = 1e7
     # Concurrent provider requests during a daily backfill
     price_backfill_max_workers: int = 4
 

@@ -22,6 +22,7 @@ from ..models import (
     TransactionCreate,
 )
 from ..config import get_settings
+from ..currency import normalize_provider_currency
 from ..errors import AppError
 from ..copilot.config import CopilotConfig, resolve_copilot_config
 from ..finance_client import make_finance_client
@@ -559,6 +560,22 @@ class CsvImportService:
             if symbol and symbol != code:
                 return symbol
         return None
+
+    def _listing_currency(self, provider_symbol: str | None, fallback: str) -> str:
+        """Valuta di quotazione di un asset nuovo: quella del listing sul provider.
+
+        Letta solo alla creazione, sul simbolo provider risolto (GBp -> GBX).
+        Senza simbolo, con errore del provider o valuta non valida: ``fallback``
+        (la valuta base del portafoglio). Le transazioni restano nella valuta
+        della riga importata: la valorizzazione converte la valuta di quotazione.
+        """
+        if not provider_symbol:
+            return fallback
+        try:
+            info = self.finance_client.get_asset_info(provider_symbol)
+        except Exception:
+            return fallback
+        return normalize_provider_currency(getattr(info, "currency", None)) or fallback
 
     def build_template_xlsx(self, broker: str = "generic") -> tuple[bytes, str]:
         normalized_broker = (broker or "generic").strip().lower()
@@ -1177,7 +1194,7 @@ class CsvImportService:
                     symbol=symbol_for_asset,
                     name=titolo,
                     asset_type="stock",
-                    quote_currency=base_ccy,
+                    quote_currency=self._listing_currency(provider_symbol, base_ccy),
                     isin=isin,
                 ))
                 asset_id = asset.id

@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, Query
 
 from ..auth import AuthContext
 from ..constants.benchmarks import BENCHMARKS
+from ..currency import normalize_provider_currency
 from ..rate_limit import require_auth_rate_limited
 from ..errors import AppError, ProviderError
 from ..finance_client import make_finance_client, QUOTE_TYPE_MAP, resolve_provider_symbol_candidates
@@ -290,6 +291,13 @@ def register_assets_routes(
         created = False
         resolved_asset: AssetRead | None = None
 
+        provider_name = (payload.provider or settings.finance_provider).lower()
+        resolved_provider_symbol = _pick_provider_symbol(
+            symbol=symbol,
+            provider_symbol=payload.provider_symbol,
+            isin=payload.isin,
+        )
+
         existing = repo.find_asset_by_symbol(symbol)
         if existing:
             try:
@@ -298,9 +306,15 @@ def register_assets_routes(
                 raise AppError(code="not_found", message=str(exc), status_code=404) from exc
         else:
             detected_type = "stock"
+            # quote_currency = valuta del listing sul provider (GBp -> GBX), letta
+            # sul simbolo con cui l'asset verrà prezzato. Le transazioni restano
+            # nella valuta inserita: la valorizzazione converte la valuta di
+            # quotazione con l'FX. Senza dati dal provider: valuta base.
+            quote_currency = base_ccy
             try:
                 client = make_finance_client(settings)
-                info = client.get_asset_info(symbol)
+                info = client.get_asset_info(resolved_provider_symbol)
+                quote_currency = normalize_provider_currency(getattr(info, "currency", None)) or base_ccy
                 if info.quote_type:
                     detected_type = QUOTE_TYPE_MAP.get(info.quote_type.upper(), "stock")
             except Exception:
@@ -314,7 +328,7 @@ def register_assets_routes(
                         asset_type=detected_type,
                         exchange_code=None,
                         exchange_name=payload.exchange,
-                        quote_currency=base_ccy,
+                        quote_currency=quote_currency,
                         isin=payload.isin.strip().upper() if payload.isin else None,
                         active=True,
                     )
@@ -331,13 +345,6 @@ def register_assets_routes(
 
         if resolved_asset is None:
             raise AppError(code="bad_request", message="Impossibile risolvere asset", status_code=400)
-
-        provider_name = (payload.provider or settings.finance_provider).lower()
-        resolved_provider_symbol = _pick_provider_symbol(
-            symbol=symbol,
-            provider_symbol=payload.provider_symbol,
-            isin=payload.isin,
-        )
 
         try:
             repo.upsert_asset_provider_symbol(
