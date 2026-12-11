@@ -181,3 +181,44 @@ def test_batch_upsert_without_rows_takes_no_connection():
     repo.batch_upsert_price_bars_1d(asset_id=7, provider="yfinance", rows=[])
 
     assert repo.conn.statement is None
+
+
+# --- startup migration ----------------------------------------------------------
+
+
+def test_startup_migrations_ensure_the_adj_close_column(monkeypatch):
+    # batch_upsert_price_bars_1d always writes adj_close: the column must exist
+    # even on a database that never got database/migrations applied.
+    import app.db as db
+    import app.main as api_main
+
+    executed = []
+
+    class _Conn:
+        def execute(self, statement, *args):
+            executed.append(" ".join(str(statement).split()))
+
+    class _Begin:
+        def __enter__(self):
+            return _Conn()
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(db, "engine", SimpleNamespace(begin=lambda: _Begin()))
+    api_main._apply_pending_migrations()
+
+    statement = "alter table price_bars_1d add column if not exists adj_close numeric(28,10);"
+    assert any(statement in sql for sql in executed)
+
+
+def test_startup_and_database_migrations_add_the_same_column():
+    from pathlib import Path
+
+    from app.sql import load_sql
+
+    repo_root = Path(__file__).resolve().parents[4]
+    database_copy = (repo_root / "database/migrations/20261211_01_price_bars_adj_close.sql").read_text(encoding="utf-8")
+    statement = "alter table price_bars_1d add column if not exists adj_close numeric(28,10);"
+    assert statement in load_sql("migrations/add_price_bars_adj_close")
+    assert statement in database_copy
