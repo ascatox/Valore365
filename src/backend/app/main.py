@@ -63,6 +63,7 @@ from .services.market_data_sync import MarketDataSyncService, launch_startup_cat
 from .services.pac_service import PacExecutionService
 from .services.performance_service import PerformanceService
 from .services.pricing_service import PriceIngestionService
+from .services.quote_currency_realign import QuoteCurrencyRealignService
 from .justetf_client import JustEtfClient
 from .services.doctor_policy.service import get_doctor_policy_service
 from .services.auditor.store import AuditorNightlyService, launch_interrupted_check
@@ -85,6 +86,7 @@ from .api.routes_csv import register_csv_routes
 from .api.routes_pac import register_pac_routes
 from .api.routes_copilot import register_copilot_routes
 from .api.routes_internal import register_internal_routes
+from .api.routes_admin_maintenance import register_admin_maintenance_routes
 from .api.routes_auditor_internal import register_auditor_internal_routes
 from .api.routes_auditor_user import register_auditor_user_routes
 from .mcp_server import register_mcp_routes
@@ -131,6 +133,8 @@ market_data_sync = MarketDataSyncService(settings, repo, pricing_service, histor
 scheduler = PriceRefreshScheduler(
     settings, pricing_service, pac_service, historical_service, repo, market_data_sync=market_data_sync,
 )
+# TASK-41 / TASK-100: riallineamento di assets.quote_currency dall'area Admin.
+quote_currency_realign = QuoteCurrencyRealignService(settings, repo, historical_service)
 # TASK-57: background backfill of the field encryption at startup.
 field_encryption_backfill = FieldEncryptionBackfillRunner(engine)
 # TASK-80: nightly Auditor run (POST /api/internal/auditor/run from GitHub Actions):
@@ -195,6 +199,15 @@ def _apply_pending_migrations():
         logging.getLogger(__name__).info("market data sync tables ensured")
     except Exception as exc:
         logging.getLogger(__name__).warning("Market data sync migration check failed: %s", exc)
+    # 'admin_rebuild' trigger (Admin history rebuild, TASK-100): after the table
+    # exists, own transaction; the constraint is recreated only when needed.
+    try:
+        with _engine.begin() as conn:
+            from .sql import load_sql
+            conn.execute(text(load_sql("migrations/add_market_data_sync_admin_rebuild")))
+        logging.getLogger(__name__).info("market data sync admin_rebuild trigger ensured")
+    except Exception as exc:
+        logging.getLogger(__name__).warning("Market data sync admin_rebuild migration check failed: %s", exc)
     # Portfolio Doctor 2.0 policies: own transaction, like the one above.
     try:
         with _engine.begin() as conn:
@@ -450,6 +463,12 @@ register_auditor_internal_routes(
     router,
     settings=settings,
     service=RuntimeDependencyProxy(lambda: auditor_nightly),
+)
+# TASK-41 / TASK-100: manutenzione dei dati di mercato (require_admin).
+register_admin_maintenance_routes(
+    router,
+    realign_service=RuntimeDependencyProxy(lambda: quote_currency_realign),
+    market_data_sync=RuntimeDependencyProxy(lambda: market_data_sync),
 )
 # TASK-81: controlli notturni dei propri portafogli, in sola lettura (Doctor).
 register_auditor_user_routes(

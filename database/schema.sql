@@ -293,7 +293,7 @@ create table pac_executions (
 -- (migrations/20261103_01_market_data_sync.sql, che attiva anche la RLS).
 create table if not exists market_data_sync_runs (
   id bigserial primary key,
-  trigger text not null check (trigger in ('startup', 'external', 'scheduler', 'manual')),
+  trigger text not null check (trigger in ('startup', 'external', 'scheduler', 'manual', 'admin_rebuild')),
   status text not null default 'running' check (status in ('running', 'success', 'partial', 'failed')),
   started_at timestamptz not null default now(),
   finished_at timestamptz,

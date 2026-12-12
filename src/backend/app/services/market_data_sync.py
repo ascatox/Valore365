@@ -3,7 +3,9 @@
 Una sola funzione fa il lavoro, chiunque la avvii: ``MarketDataSyncService.run_sync``
 (o ``start_in_background`` per l'endpoint interno). Trigger: recupero
 all'avvio ('startup'), GitHub Actions via POST /api/internal/market-data/sync
-('external'), job delle barre dello scheduler interno ('scheduler'), manuale.
+('external'), job delle barre dello scheduler interno ('scheduler'), manuale,
+ricostruzione dello storico dall'area Admin ('admin_rebuild', TASK-100: finestra
+forzata ``lookback_days`` per barre e cambi, più le barre dei benchmark).
 
 Concorrenza: prima un lock di processo (threading.Lock), poi un lock di
 database ``pg_try_advisory_xact_lock(MARKET_DATA_SYNC_LOCK_KEY)`` preso su una
@@ -48,9 +50,13 @@ logger = logging.getLogger(__name__)
 
 # Chiave del lock advisory (bigint arbitrario, unico nel database).
 MARKET_DATA_SYNC_LOCK_KEY = 54_365_001
-VALID_TRIGGERS = frozenset({"startup", "external", "scheduler", "manual"})
+VALID_TRIGGERS = frozenset({"startup", "external", "scheduler", "manual", "admin_rebuild"})
 # La finestra delle barre copre sempre almeno un weekend lungo con festività.
 MIN_LOOKBACK_DAYS = 5
+# Finestra forzata (ricostruzione dello storico, TASK-100): ignora
+# market_data_sync_max_lookback_days ma resta in questo intervallo.
+FORCED_LOOKBACK_MIN_DAYS = 30
+FORCED_LOOKBACK_MAX_DAYS = 2000
 # Il recupero all'avvio non riparte se una run è finita da meno di così (un
 # asset che il provider non aggiorna più non deve far ripartire una run a
 # ogni risveglio dell'istanza).
@@ -164,6 +170,8 @@ class SyncContext:
     # asset_id -> True when its bar covers the last completed session
     up_to_date: dict[int, bool] = field(default_factory=dict)
     lookback_days: int = MIN_LOOKBACK_DAYS
+    # Forced window (admin history rebuild): bypasses max_lookback_days.
+    lookback_override: int | None = None
 
 
 @dataclass(frozen=True)
@@ -293,11 +301,57 @@ def step_fx(svc: "MarketDataSyncService", ctx: SyncContext) -> dict:
     }
 
 
+def step_benchmarks(svc: "MarketDataSyncService", ctx: SyncContext) -> dict:
+    """Benchmark bars (dashboard comparison) over the same window, for benchmarks no portfolio holds.
+
+    Only in forced-window runs (admin history rebuild): the scheduler's daily
+    benchmark backfill covers the last 30 days only, so older closes stored
+    dividend-adjusted would stay. Best effort, no per-asset sync state.
+    """
+    assets = svc.benchmark_assets(exclude={a.asset_id for a in ctx.assets})
+    if not assets:
+        return {"status": "ok", "requested": 0, "updated": 0, "failed": 0, "lookback_days": ctx.lookback_days}
+    result = svc.historical_service.refresh_recent_daily_bars(days=ctx.lookback_days, now=ctx.now, assets=assets)
+    failed = len(result.failed)
+    if not failed:
+        status = "ok"
+    elif failed == len(assets):
+        status = "failed"
+    else:
+        status = "partial"
+    return {
+        "status": status,
+        "requested": len(assets),
+        "lookback_days": ctx.lookback_days,
+        "updated": len(result.updated),
+        "failed": failed,
+        "errors": [f"{s}: errore del provider" for s in result.failed][:MAX_STEP_ERRORS],
+    }
+
+
 DEFAULT_STEPS: tuple[SyncStep, ...] = (
     SyncStep("quotes", step_quotes, blocking=False),
     SyncStep("bars", step_bars),
     SyncStep("fx", step_fx),
 )
+# Extra steps of the forced-window runs (admin history rebuild), after the registered ones.
+FORCED_LOOKBACK_STEPS: tuple[SyncStep, ...] = (
+    SyncStep("benchmarks", step_benchmarks, blocking=False),
+)
+
+
+def validate_forced_lookback(days: int | None) -> int | None:
+    """None, or ``days`` as an int within FORCED_LOOKBACK_MIN_DAYS..FORCED_LOOKBACK_MAX_DAYS (else ValueError)."""
+    if days is None:
+        return None
+    if isinstance(days, bool) or int(days) != days:
+        raise ValueError(f"lookback_days non valido: {days}")
+    value = int(days)
+    if not FORCED_LOOKBACK_MIN_DAYS <= value <= FORCED_LOOKBACK_MAX_DAYS:
+        raise ValueError(
+            f"lookback_days deve essere tra {FORCED_LOOKBACK_MIN_DAYS} e {FORCED_LOOKBACK_MAX_DAYS}: {value}"
+        )
+    return value
 
 
 def run_status(steps: list[dict], blocking: set[str], ctx: SyncContext) -> str:
@@ -365,6 +419,30 @@ class MarketDataSyncService:
         assets = list(self.repository.get_held_assets_for_daily_bars(self.provider))
         skipped = [a for a in assets if is_unpriceable_on_yahoo(self.provider, a.provider_symbol)]
         return [a for a in assets if a not in skipped], skipped
+
+    def benchmark_assets(self, *, exclude: set[int] | None = None) -> list:
+        """Benchmark assets already created (GET /benchmarks), minus ``exclude``, as PricingAsset."""
+        from ..constants.benchmarks import BENCHMARK_SYMBOLS
+        from ..finance_client import is_unpriceable_on_yahoo
+        from ..repository import PricingAsset
+
+        exclude = set(exclude or ())
+        out, seen = [], set()
+        for symbol in BENCHMARK_SYMBOLS:
+            asset = self.repository.get_asset_by_symbol(symbol)
+            if not asset or int(asset["id"]) in exclude or int(asset["id"]) in seen:
+                continue
+            pricing = self.repository.get_asset_pricing_symbol(int(asset["id"]), self.provider)
+            if not pricing.provider_symbol or is_unpriceable_on_yahoo(self.provider, pricing.provider_symbol):
+                continue
+            seen.add(pricing.asset_id)
+            out.append(PricingAsset(
+                asset_id=pricing.asset_id,
+                symbol=pricing.symbol,
+                provider_symbol=pricing.provider_symbol,
+                market_symbol=pricing.provider_symbol,
+            ))
+        return out
 
     def overview(self) -> dict[str, Any]:
         return self.repository.get_market_data_sync_overview()
@@ -462,10 +540,16 @@ class MarketDataSyncService:
 
     # --- runs ---
 
-    def try_begin(self, trigger: str):
-        """Take the locks and create the run row: a handle, or AlreadyRunning."""
+    def try_begin(self, trigger: str, *, lookback_days: int | None = None):
+        """Take the locks and create the run row: a handle, or AlreadyRunning.
+
+        ``lookback_days``: forced window for the bars and FX steps (admin
+        history rebuild), FORCED_LOOKBACK_MIN_DAYS..FORCED_LOOKBACK_MAX_DAYS;
+        it bypasses market_data_sync_max_lookback_days. None: the usual window.
+        """
         if trigger not in VALID_TRIGGERS:
             raise ValueError(f"trigger non valido: {trigger}")
+        lookback_override = validate_forced_lookback(lookback_days)
         if not self._local_lock.acquire(blocking=False):
             return AlreadyRunning(run_id=self._running_run_id())
         lock = None
@@ -481,8 +565,11 @@ class MarketDataSyncService:
                 lock.release()
             self._local_lock.release()
             raise
-        logger.info("market_data_sync started run_id=%s trigger=%s", run_id, trigger)
-        return _RunHandle(run_id=run_id, trigger=trigger, lock=lock)
+        logger.info(
+            "market_data_sync started run_id=%s trigger=%s%s", run_id, trigger,
+            f" lookback_days={lookback_override}" if lookback_override is not None else "",
+        )
+        return _RunHandle(run_id=run_id, trigger=trigger, lock=lock, lookback_override=lookback_override)
 
     def _running_run_id(self) -> int | None:
         try:
@@ -491,17 +578,17 @@ class MarketDataSyncService:
         except Exception:
             return None
 
-    def run_sync(self, trigger: str):
+    def run_sync(self, trigger: str, *, lookback_days: int | None = None):
         """Run the whole sync in this thread: SyncOutcome, or AlreadyRunning."""
-        handle = self.try_begin(trigger)
+        handle = self.try_begin(trigger, lookback_days=lookback_days)
         if isinstance(handle, AlreadyRunning):
             logger.info("market_data_sync skipped trigger=%s: already running run_id=%s", trigger, handle.run_id)
             return handle
         return self._execute(handle)
 
-    def start_in_background(self, trigger: str):
+    def start_in_background(self, trigger: str, *, lookback_days: int | None = None):
         """Lock + run row now, steps in a daemon thread: SyncStarted, or AlreadyRunning."""
-        handle = self.try_begin(trigger)
+        handle = self.try_begin(trigger, lookback_days=lookback_days)
         if isinstance(handle, AlreadyRunning):
             return handle
         try:
@@ -530,20 +617,24 @@ class MarketDataSyncService:
             grace=self.grace,
             provider=self.provider,
             max_lookback_days=self.max_lookback_days,
+            lookback_override=handle.lookback_override,
         )
+        run_steps = self._steps_for(handle)
         try:
             try:
                 ctx.assets, ctx.skipped = self._held_assets()
-                ctx.lookback_days = self._lookback_days(ctx)
+                ctx.lookback_days = (
+                    ctx.lookback_override if ctx.lookback_override is not None else self._lookback_days(ctx)
+                )
             except Exception as exc:
                 error = f"lettura degli asset in portafoglio fallita: {str(exc)[:200]}"
                 logger.exception("market_data_sync run_id=%s setup failed", handle.run_id)
                 raise _SetupFailed() from exc
-            for step in self.steps:
+            for step in run_steps:
                 steps.append(self._run_step(step, ctx))
                 self._save_progress(handle.run_id, steps, ctx)
                 handle.lock.heartbeat()
-            status = run_status(steps, {s.name for s in self.steps if s.blocking}, ctx)
+            status = run_status(steps, {s.name for s in run_steps if s.blocking}, ctx)
             if status != "success":
                 error = self._summary_error(steps, ctx)
         except _SetupFailed:
@@ -582,6 +673,14 @@ class MarketDataSyncService:
             outcome.assets_failed, len(ctx.skipped), f" error={error}" if error else "",
         )
         return outcome
+
+    def _steps_for(self, handle: "_RunHandle") -> list[SyncStep]:
+        """Registered steps, plus FORCED_LOOKBACK_STEPS in a forced-window run."""
+        steps = list(self.steps)
+        if handle.lookback_override is not None:
+            names = {s.name for s in steps}
+            steps += [s for s in FORCED_LOOKBACK_STEPS if s.name not in names]
+        return steps
 
     def _lookback_days(self, ctx: SyncContext) -> int:
         """Days back to the oldest per-asset last bar (+1), capped at max_lookback_days."""
@@ -674,6 +773,7 @@ class _RunHandle:
     run_id: int
     trigger: str
     lock: Any
+    lookback_override: int | None = None
 
 
 # --- startup catch-up -------------------------------------------------------

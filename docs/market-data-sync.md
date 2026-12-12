@@ -2,7 +2,7 @@
 
 I prezzi del portafoglio (quotazioni, chiusure giornaliere, cambi) vengono aggiornati da **una sola
 procedura**, `MarketDataSyncService.run_sync` (`src/backend/app/services/market_data_sync.py`), che può
-partire da quattro inneschi:
+partire da cinque inneschi:
 
 | Innesco (`trigger`) | Quando |
 |---|---|
@@ -10,6 +10,7 @@ partire da quattro inneschi:
 | `startup` | all'avvio del backend, in background, se l'ultima sincronizzazione riuscita è precedente all'ultima seduta conclusa |
 | `scheduler` | job giornaliero interno delle barre (`DAILY_BARS_SCHEDULER_*`), se l'istanza è sveglia |
 | `manual` | riservato a chiamate dirette del servizio (script, shell) |
+| `admin_rebuild` | pagina Admin → "Manutenzione dati di mercato" → "Riscarica 2000 giorni" (ricostruzione dello storico, vedi sotto) |
 
 Lo scheduler interno da solo non basta: su Render l'istanza può essere sospesa e il job salta. Un
 aggiornamento mancato si recupera al successivo avvio o al successivo trigger esterno.
@@ -27,7 +28,8 @@ aggiornamento mancato si recupera al successivo avvio o al successivo trigger es
      portafogli). *Best effort*: un errore qui viene registrato ma non decide l'esito, perché il dato di
      riferimento è la chiusura giornaliera;
    - `bars`: barre giornaliere dall'ultima barra salvata dell'asset più indietro, con un limite di
-     `MARKET_DATA_SYNC_MAX_LOOKBACK_DAYS` giorni (minimo 5);
+     `MARKET_DATA_SYNC_MAX_LOOKBACK_DAYS` giorni (minimo 5); nella ricostruzione dello storico la
+     finestra è forzata (30–2000 giorni) e ignora il limite;
    - `fx`: cambi giornalieri delle valute in uso (valuta di acquisto o di quotazione → valuta base del
      portafoglio), stessa finestra, stessa validazione del backfill esistente.
 3. **Stato persistente** (migrazione `database/migrations/20261103_01_market_data_sync.sql`):
@@ -66,6 +68,25 @@ Rate limit per IP (finestra 1 ora): `POST` 10, `status` 240, autenticazioni fall
 non viene mai bloccato dagli errori altrui). Le risposte contengono solo conteggi e simboli, mai dati
 degli utenti.
 
+## Ricostruzione dello storico e valuta di quotazione (area Admin, TASK-100)
+
+Azioni una tantum dell'amministratore (`require_admin`, utenti in `ADMIN_USER_IDS` / `ADMIN_EMAILS`),
+dalla card "Manutenzione dati di mercato" della pagina Admin, al posto degli script sul server:
+
+| Endpoint | Risposte |
+|---|---|
+| `GET /api/admin/assets/quote-currency` | anteprima, nessuna scrittura: `{provider, candidates, changes: [{asset_id, symbol, provider_symbol, stored, provider, portfolio_count}], skipped: [{asset_id, symbol, provider_symbol, reason}]}` |
+| `POST /api/admin/assets/quote-currency/apply` | body `{asset_ids: [int]}` (1–500). Il piano viene ricalcolato lato server sui soli id ricevuti (le valute non arrivano mai dal client), `assets.quote_currency` aggiornata solo dove vale ancora il valore letto, poi 2000 giorni di cambi per le coppie delle nuove valute (`fx_series_currency` verso la valuta base di ogni portafoglio che usa l'asset). Risposta: `applied`, `not_applied` con il motivo, `portfolios_affected`, `fx_pairs_requested/updated/no_data/failed` |
+| `POST /api/admin/market-data/rebuild-history?days=2000` | `days` 30–2000. Avvia in background questa sincronizzazione con trigger `admin_rebuild` e finestra forzata di `days` giorni per `bars` e `fx`, più il passo `benchmarks` (barre dei benchmark del grafico di confronto non presenti nei portafogli, non bloccante). `202 {run_id, status: "running", lookback_days}`; `409 {code: "already_running", run_id}` (anche in `error.details.run_id`) se una sincronizzazione è in corso |
+| `GET /api/admin/market-data/rebuild-history` | lo stesso stato di `GET /api/internal/market-data/sync/status` (ultima run con i passi, run in corso, ultima riuscita, asset in ritardo) |
+
+La ricostruzione riscrive le chiusure salvate in passato rettificate per i dividendi con le chiusure
+effettive (`close`) e scarica lo storico FX delle nuove coppie. La sincronizzazione normale resta
+limitata da `MARKET_DATA_SYNC_MAX_LOOKBACK_DAYS`. Il trigger `admin_rebuild` richiede la migrazione
+`database/migrations/20261212_01_market_data_sync_admin_rebuild.sql` (idempotente, applicata anche
+all'avvio del backend). `scripts/realign_quote_currency.py` resta come alternativa da terminale per la
+valuta di quotazione (stessa logica, `src/backend/app/services/quote_currency_realign.py`).
+
 ## MCP
 
 I tool che restituiscono valori aggiungono `data_freshness` (`last_successful_price_sync`,
@@ -75,8 +96,9 @@ I tool che restituiscono valori aggiungono `data_freshness` (`last_successful_pr
 ## Setup (proprietario)
 
 1. **Migrazione su Supabase.** SQL Editor → incollare ed eseguire
-   `database/migrations/20261103_01_market_data_sync.sql` (idempotente: si può rieseguire). Il backend
-   crea comunque le tabelle all'avvio se mancano; la migrazione esplicita attiva anche la RLS.
+   `database/migrations/20261103_01_market_data_sync.sql` e poi
+   `database/migrations/20261212_01_market_data_sync_admin_rebuild.sql` (idempotenti: si possono
+   rieseguire). Il backend le applica comunque all'avvio; la migrazione esplicita attiva anche la RLS.
 2. **Token.** Generare un valore casuale lungo, per esempio
    `python -c "import secrets; print(secrets.token_urlsafe(48))"`.
 3. **Render.** Dashboard → servizio `valore365-api` → Environment → `MARKET_DATA_SYNC_TOKEN` = il token

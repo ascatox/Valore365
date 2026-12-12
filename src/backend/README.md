@@ -102,6 +102,14 @@ Pricing / storico:
 - `POST /api/prices/refresh`
 - `POST /api/prices/backfill-daily`
 
+Admin (`require_admin`, vedi [docs/market-data-sync.md](../../docs/market-data-sync.md#ricostruzione-dello-storico-e-valuta-di-quotazione-area-admin-task-100)):
+- `GET /api/admin/usage-summary`
+- `GET /api/admin/field-encryption/backfill`
+- `GET /api/admin/auditor/latest`
+- `GET /api/admin/assets/quote-currency` (anteprima del riallineamento della valuta di quotazione)
+- `POST /api/admin/assets/quote-currency/apply`
+- `POST /api/admin/market-data/rebuild-history?days=2000` / `GET /api/admin/market-data/rebuild-history`
+
 Analytics / dashboard:
 - `GET /api/portfolios/{portfolio_id}/summary`
 - `POST /api/public/portfolio/analyze`
