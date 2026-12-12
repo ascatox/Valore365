@@ -1,4 +1,5 @@
 import { useComputedColorScheme, useMantineTheme } from '@mantine/core';
+import { isZeroAtPrecision } from './formatters';
 
 /**
  * Chart colours from the theme, so series follow the brand palette and stay
@@ -21,6 +22,9 @@ export function useChartColors() {
     attention: theme.colors.orange[shade],
     secondary: isDark ? '#8aa4c0' : '#47607a',
     benchmark: isDark ? theme.colors.gray[5] : theme.colors.gray[6],
-    signed: (value: number | null | undefined) => ((value ?? 0) < 0 ? theme.colors.red[shade] : theme.colors.green[shade]),
+    // A value that displays as 0,00 (e.g. -0.004) is not a loss.
+    signed: (value: number | null | undefined) => (
+      value != null && value < 0 && !isZeroAtPrecision(value) ? theme.colors.red[shade] : theme.colors.green[shade]
+    ),
   };
 }

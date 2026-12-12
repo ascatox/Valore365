@@ -129,36 +129,54 @@ def register_rebalancing_routes(
 
         allocation_by_asset = {item.asset_id: item for item in allocation}
         position_by_asset = {item.asset_id: item for item in positions}
-        quote_ccy_by_asset = repo.get_quote_currencies_for_assets([t.asset_id for t in target_alloc])
+        base_ccy = summary.base_currency.upper()
 
+        # Every price is in the base currency: the orders are entered in the
+        # base currency (the app's convention, see rebalance_commit), so
+        # foreign-quoted assets (USD, GBP, GBX...) are converted, not skipped.
+        # Positions' market_price is already in base (shared FX rule); a
+        # provider quote is converted with the latest rate of the same rule
+        # (repository/_fx.py: minor units x0.01).
         quote_by_asset: dict[int, float] = {}
         skipped: list[str] = []
         warnings: list[str] = []
 
+        fx = None
+        quote_ccy_by_asset: dict[int, str] = {}
+        if payload.use_latest_prices:
+            quote_ccy_by_asset = repo.get_quote_currencies_for_assets([t.asset_id for t in target_alloc])
+            fx = repo.get_fx_table(list(quote_ccy_by_asset.values()), base_ccy)
+
         for target in target_alloc:
             aid = target.asset_id
-            quote_ccy = (quote_ccy_by_asset.get(aid) or summary.base_currency).upper()
-            if quote_ccy != summary.base_currency.upper():
-                skipped.append(f"{target.symbol}: valuta {quote_ccy} diversa da {summary.base_currency} (preview MVP)")
-                continue
-
+            pos = position_by_asset.get(aid)
+            position_price = float(pos.market_price) if pos and pos.market_price > 0 else None
             try:
                 if payload.use_latest_prices:
+                    quote_ccy = (quote_ccy_by_asset.get(aid) or base_ccy).upper()
+                    rate = fx.rate(quote_ccy, None)
+                    if rate is None:
+                        # No FX series at all for the quote currency.
+                        if position_price is not None:
+                            quote_by_asset[aid] = position_price
+                            warnings.append(
+                                f"{target.symbol}: cambio {quote_ccy}/{base_ccy} non disponibile, usato il prezzo delle posizioni"
+                            )
+                        else:
+                            skipped.append(f"{target.symbol}: prezzo non disponibile (cambio {quote_ccy}/{base_ccy} mancante)")
+                        continue
                     pricing_asset = repo.get_asset_pricing_symbol(aid, provider=settings.finance_provider)
                     quote = finance_client.get_quote(pricing_asset.provider_symbol)
-                    quote_by_asset[aid] = float(quote.price)
+                    quote_by_asset[aid] = float(quote.price) * rate
+                elif position_price is not None:
+                    quote_by_asset[aid] = position_price
                 else:
-                    pos = position_by_asset.get(aid)
-                    if pos and pos.market_price > 0:
-                        quote_by_asset[aid] = float(pos.market_price)
-                    else:
-                        skipped.append(f"{target.symbol}: prezzo non disponibile")
+                    skipped.append(f"{target.symbol}: prezzo non disponibile")
             except Exception as exc:  # noqa: BLE001 - preview should degrade gracefully
                 skipped.append(f"{target.symbol}: prezzo non disponibile ({exc})")
 
         cash_input = float(payload.cash_to_allocate or 0.0) if payload.mode == "buy_only" else 0.0
         min_order = float(payload.min_order_value or 0.0)
-        base_ccy = summary.base_currency.upper()
 
         # Shared, order-independent algorithm (app.services.rebalance), same
         # base as get_target_drift and the holdings table (TASK-95): weights on
@@ -182,7 +200,6 @@ def register_rebalancing_routes(
                 current_value = float(current_pos.market_value or 0.0)
             else:
                 current_value = float(current_alloc.market_value) if current_alloc else 0.0
-            quote_ccy = (quote_ccy_by_asset.get(aid) or summary.base_currency).upper()
             price = quote_by_asset.get(aid)
             holdings.append(
                 RebalanceHolding(
@@ -190,7 +207,7 @@ def register_rebalancing_routes(
                     symbol=target.symbol,
                     current_value=current_value,
                     target_weight_pct=float(target.weight_pct),
-                    tradable=price is not None and price > 0 and quote_ccy == base_ccy,
+                    tradable=price is not None and price > 0,
                 )
             )
 
@@ -218,7 +235,7 @@ def register_rebalancing_routes(
             target = target_by_asset[order.key]
             pos = position_by_asset.get(order.key)
             current_qty = float(pos.quantity) if pos else 0.0
-            price = float(quote_by_asset[order.key])
+            price = float(quote_by_asset[order.key])  # base currency
             qty = _rounded_qty(order.amount / price if price > 0 else 0.0)
             gross_total = round(qty * price, 2)
             if qty <= 0 or gross_total <= 0:

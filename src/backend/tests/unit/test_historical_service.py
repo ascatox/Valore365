@@ -40,8 +40,8 @@ class _FakeSettings:
     price_validation_max_daily_change_pct = 50.0
     price_validation_max_ohlc_spread_pct = 100.0
     price_validation_ohlc_range_tolerance_pct = 2.0
-    price_validation_fx_min_rate = 0.0001
-    price_validation_fx_max_rate = 10000.0
+    price_validation_fx_min_rate = 1e-7
+    price_validation_fx_max_rate = 1e7
     price_backfill_max_workers = 4
 
 

@@ -790,11 +790,11 @@ def test_yearly_mwr_is_nd_without_a_cashflow_sign_change():
     assert row.mwr_pct is None
 
 
-def test_yearly_mwr_is_nd_when_the_period_return_is_outside_the_solver_band():
-    # Inception ~41 days before year end with +40% growth: the period return
-    # is outside the solver's representable band for such a short window, so
-    # MWR must come back N/D rather than a wrong number (see the plan's Step
-    # 1.3 "Limite noto del solver" table).
+def test_yearly_mwr_of_a_short_year_with_a_large_return_converges():
+    # Inception ~41 days before year end with +40% growth: the annualized IRR
+    # (~ +1900%) is outside the solver's [-99%, +1000%] band. This used to be
+    # N/D ("Limite noto del solver"); the continuous-rate fallback now finds
+    # it, and the period return is the plain 40% of a window without flows.
     inception = date(2024, 11, 20)
     year_end = date(2024, 12, 31)
     period_days = (year_end - inception).days
@@ -806,8 +806,11 @@ def test_yearly_mwr_is_nd_when_the_period_return_is_outside_the_solver_band():
     result = service.get_yearly_returns(1, 'u')
 
     row = next(r for r in result.rows if r.year == 2024)
-    assert row.converged is False
-    assert row.mwr_pct is None
+    growth = values[year_end] / values[inception] - 1.0
+    assert row.converged is True
+    assert row.mwr_pct is not None
+    assert abs(row.mwr_pct - growth * 100.0) < 1e-4
+    assert row.mwr_annualized_pct is None
 
 
 def test_yearly_row_is_nd_when_the_year_has_no_price_coverage():
@@ -883,3 +886,166 @@ def test_monthly_returns_and_yearly_returns_agree_on_a_years_twr():
     yearly_row = next(r for r in yearly.rows if r.year == 2024)
     assert yearly_row.twr_pct is not None
     assert round(monthly.yearly_returns[0].return_pct, 4) == round(yearly_row.twr_pct, 4)
+
+
+# --- get_gain_timeseries: baseline at the window start ---
+
+
+def _daily_values(start: date, end: date, fn) -> dict[date, float]:
+    return {d: fn(i, d) for i, d in enumerate(_date_range(start, end))}
+
+
+def test_gain_timeseries_last_point_matches_the_summary_gain():
+    # 100k before the window, +10k deposited inside it, growing 0.05% a day:
+    # the window gain is what the summary reports, not ~ the whole value.
+    inception = date(2024, 1, 1)
+    today = date.today()
+    start = today - timedelta(days=30)
+    deposit_day = start + timedelta(days=5)
+    values = _daily_values(
+        start - timedelta(days=1), today,
+        lambda i, d: 100000.0 * (1.0005 ** i) + (10000.0 if d >= deposit_day else 0.0),
+    )
+    repo = _FakeRepo(
+        created=inception, inception=inception, values=values,
+        cashflows=[CashFlowEntry(date=deposit_day.isoformat(), side='deposit', amount=10000.0)],
+    )
+    service = PerformanceService(repo)
+
+    summary = service.get_performance_summary(1, 'u', '1m')
+    points = service.get_gain_timeseries(1, 'u', start_date=date.fromisoformat(summary.start_date), end_date=today)
+
+    assert summary.initial_value is not None
+    assert points[-1].absolute_gain == summary.absolute_gain
+    assert points[-1].net_invested == round(summary.initial_value + summary.net_invested, 2)
+    assert points[-1].absolute_gain < 5000.0  # the gain, not the ~111k portfolio value
+
+
+def test_gain_timeseries_first_point_of_a_mid_history_window_is_the_days_change():
+    inception = date(2024, 1, 1)
+    start, end = date(2025, 6, 10), date(2025, 6, 20)
+    values = _daily_values(start - timedelta(days=1), end, lambda i, d: 50000.0 + 100.0 * i)
+    repo = _FakeRepo(created=inception, inception=inception, values=values)
+    service = PerformanceService(repo)
+
+    points = service.get_gain_timeseries(1, 'u', start_date=start, end_date=end)
+
+    assert points[0].absolute_gain == 100.0  # 50100 - 50000, not 50100
+    assert points[0].net_invested == 50000.0
+    assert points[-1].absolute_gain == 1100.0
+
+
+def test_gain_timeseries_since_inception_is_unchanged():
+    inception = date(2025, 1, 1)
+    end = date(2025, 1, 10)
+    values = _daily_values(inception, end, lambda i, d: 1000.0 + 10.0 * i)
+    repo = _FakeRepo(
+        created=inception, inception=inception, values=values,
+        cashflows=[CashFlowEntry(date=inception.isoformat(), side='deposit', amount=1000.0)],
+    )
+    service = PerformanceService(repo)
+
+    points = service.get_gain_timeseries(1, 'u', start_date=inception, end_date=end)
+
+    assert points[0].net_invested == 1000.0 and points[0].absolute_gain == 0.0
+    assert points[-1].absolute_gain == 90.0
+
+
+# --- MWR windows aligned with calculate_mwr (AUDIT-F2) ---
+
+
+def test_mwr_timeseries_last_point_matches_calculate_mwr_with_zero_start_value():
+    # Nothing invested at the window start, first deposit on day 5, +3% by the
+    # end: the series must compound over the invested days only, like the KPI.
+    start, deposit_day, end = date(2026, 1, 1), date(2026, 1, 6), date(2026, 1, 21)
+    values = _daily_values(
+        start, end,
+        lambda i, d: 0.0 if d < deposit_day else 1000.0 * (1.0 + 0.03 * (d - deposit_day).days / 15.0),
+    )
+    repo = _FakeRepo(
+        created=start, values=values,
+        cashflows=[CashFlowEntry(date=deposit_day.isoformat(), side='deposit', amount=1000.0)],
+    )
+    service = PerformanceService(repo)
+
+    result = service.calculate_mwr(1, 'u', start, end)
+    points = service.get_mwr_timeseries(1, 'u', start, end)
+
+    assert result.start_date == deposit_day.isoformat()
+    assert result.mwr_pct is not None and abs(result.mwr_pct - 3.0) < 1e-4
+    assert points[-1].date == end.isoformat()
+    assert abs(points[-1].cumulative_mwr_pct - result.mwr_pct) < 1e-6
+    # Before (and on) the effective start: 0, like the TWR series.
+    assert all(p.cumulative_mwr_pct == 0.0 for p in points if p.date <= deposit_day.isoformat())
+
+
+def test_mwr_timeseries_weekly_last_point_matches_calculate_mwr_with_zero_start_value():
+    # > 365 days: weekly sampling; the first deposit is not a sampled day.
+    start, deposit_day, end = date(2024, 1, 1), date(2024, 3, 13), date(2025, 6, 30)
+    repo = _FakeRepo(
+        created=start,
+        values={d: (0.0 if d < deposit_day else 1000.0 + (d - deposit_day).days * 0.5)
+                for d in _date_range(start, end)},
+        cashflows=[CashFlowEntry(date=deposit_day.isoformat(), side='deposit', amount=1000.0)],
+    )
+    service = PerformanceService(repo)
+
+    points = service.get_mwr_timeseries(1, 'u', start, end)
+    assert repo.batch_calls == 1  # the moved start is read in the same query
+    result = service.calculate_mwr(1, 'u', start, end)
+
+    assert points[-1].date == end.isoformat()
+    assert abs(points[-1].cumulative_mwr_pct - result.mwr_pct) < 1e-6
+
+
+def test_yearly_mwr_starts_on_the_first_deposit_when_the_year_opens_at_zero():
+    # Inception year opening at 0, 1000 deposited on 1 July, 1100 on 31 Dec:
+    # +10% earned. Compounding the annual rate over the empty first half used
+    # to report ~ +20.9%.
+    inception = date(2024, 1, 1)
+    deposit_day = date(2024, 7, 1)
+    year_end = date(2024, 12, 31)
+    today = date.today()
+    values = {}
+    for d in _date_range(inception, today):
+        if d < deposit_day:
+            values[d] = 0.0
+        elif d <= year_end:
+            values[d] = 1000.0 * (1.1 ** ((d - deposit_day).days / (year_end - deposit_day).days))
+        else:
+            values[d] = 1100.0
+    repo = _FakeRepo(
+        created=inception, inception=inception, values=values,
+        cashflows=[CashFlowEntry(date=deposit_day.isoformat(), side='deposit', amount=1000.0)],
+    )
+    service = PerformanceService(repo)
+
+    result = service.get_yearly_returns(1, 'u')
+
+    row = next(r for r in result.rows if r.year == 2024)
+    assert row.converged is True
+    assert abs(row.mwr_pct - 10.0) < 1e-3
+    assert abs(row.twr_pct - 10.0) < 1e-3
+    assert row.mwr_annualized_pct is None
+    assert row.start_date == inception.isoformat()  # the row window is unchanged
+
+
+def test_summary_reads_every_twr_valuation_in_one_query():
+    # Flows inside the window: the TWR also reads the day before each flow day
+    # (denominator floor); the summary prefetch must cover it.
+    inception = date(2024, 1, 1)
+    today = date.today()
+    start = today - timedelta(days=90)
+    repo = _FakeRepo(
+        created=inception, inception=inception,
+        values={d: 1000.0 + i for i, d in enumerate(_date_range(start - timedelta(days=1), today))},
+        cashflows=[
+            CashFlowEntry(date=(start + timedelta(days=10)).isoformat(), side='deposit', amount=200.0),
+            CashFlowEntry(date=(start + timedelta(days=40)).isoformat(), side='withdrawal', amount=-50.0),
+        ],
+    )
+    service = PerformanceService(repo)
+
+    service.get_performance_summary(1, 'u', '3m')
+
+    assert repo.batch_calls == 1

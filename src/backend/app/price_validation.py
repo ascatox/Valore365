@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass, field
 from datetime import date
 
@@ -118,20 +119,35 @@ def validate_quote_price(
     return result
 
 
+# Absolute bounds of a plausible FX rate. Real pairs stay well inside them
+# (IDR->EUR ~0.00006, EUR->IDR ~17000, VND and IRR further out but within
+# ~1e-6..1e6): they only reject garbage (provider sentinels, unit errors of
+# several orders of magnitude), never a legitimate currency.
+FX_RATE_MIN = 1e-7
+FX_RATE_MAX = 1e7
+
+
 def validate_fx_rate(
     *,
     from_ccy: str,
     to_ccy: str,
     price_date: date,
     rate: float,
-    min_rate: float = 0.0001,
-    max_rate: float = 10000.0,
+    min_rate: float = FX_RATE_MIN,
+    max_rate: float = FX_RATE_MAX,
 ) -> ValidationResult:
     result = ValidationResult()
-    if rate <= 0:
+    try:
+        value = float(rate)
+    except (TypeError, ValueError):
+        value = math.nan
+    if not math.isfinite(value):
+        result.valid = False
+        result.rejected_reason = f"rate={rate} is not finite"
+    elif value <= 0:
         result.valid = False
         result.rejected_reason = f"rate={rate} <= 0"
-    elif rate < min_rate or rate > max_rate:
+    elif value < min_rate or value > max_rate:
         result.valid = False
         result.rejected_reason = f"rate={rate} outside [{min_rate}, {max_rate}]"
 

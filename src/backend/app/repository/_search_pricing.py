@@ -355,6 +355,13 @@ class SearchPricingMixin:
         provider: str,
         rows: list[dict],
     ) -> None:
+        """Insert or overwrite daily bars.
+
+        ``close`` is the raw (split-adjusted, not dividend-adjusted) close used
+        for valuation; ``adj_close`` is the provider's dividend-adjusted close,
+        null for rows without it (e.g. TwelveData). Both are overwritten on
+        conflict, so a backfill replaces adjusted history stored earlier.
+        """
         if not rows:
             return
         provider_value = provider.strip().lower()
@@ -367,6 +374,7 @@ class SearchPricingMixin:
                 "high": row["high"],
                 "low": row["low"],
                 "close": row["close"],
+                "adj_close": row.get("adj_close"),
                 "volume": row["volume"],
             }
             for row in rows
@@ -375,14 +383,15 @@ class SearchPricingMixin:
             conn.execute(
                 text(
                     """
-                    insert into price_bars_1d (asset_id, provider, price_date, open, high, low, close, volume)
-                    values (:asset_id, :provider, :price_date, :open, :high, :low, :close, :volume)
+                    insert into price_bars_1d (asset_id, provider, price_date, open, high, low, close, adj_close, volume)
+                    values (:asset_id, :provider, :price_date, :open, :high, :low, :close, :adj_close, :volume)
                     on conflict (asset_id, provider, price_date)
                     do update set
                       open = excluded.open,
                       high = excluded.high,
                       low = excluded.low,
                       close = excluded.close,
+                      adj_close = excluded.adj_close,
                       volume = excluded.volume
                     """
                 ),

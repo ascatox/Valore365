@@ -180,7 +180,11 @@ def _build_snapshot_guidance_block(snapshot: dict) -> str:
         available_data.append("drift dal target")
         avoid_tools.append("get_target_drift")
     if "performance" in snapshot:
-        available_data.append("performance sintetica")
+        # Same periods and TWR/MWR figures as get_performance (annualized only for
+        # windows >= 365 days), so the snapshot already answers the usual questions.
+        available_data.append(
+            "performance TWR e MWR di periodo (1m, 3m, ytd, 1y; annualizzate solo se indicato)"
+        )
         avoid_tools.append("get_performance")
     if "fire" in snapshot:
         available_data.append("impostazioni FIRE")

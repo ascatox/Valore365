@@ -428,6 +428,11 @@ export interface MWRResult {
   start_date: string;
   end_date: string;
   converged: boolean;
+  /**
+   * True when the NPV has more than one root: mwr_pct is one valid IRR but
+   * not the only one (mixed-sign cashflows), so the figure is ambiguous.
+   */
+  multiple_roots?: boolean;
 }
 
 export interface PerformanceSummary {
@@ -444,6 +449,11 @@ export interface PerformanceSummary {
   initial_value: number | null;
   current_value: number;
   absolute_gain: number | null;
+  /**
+   * Part of total_deposits not recorded as a deposit: buys (or withdrawals/fees)
+   * beyond the cash available, covered by an implicit external contribution.
+   */
+  implicit_contributions?: number;
 }
 
 export interface TWRTimeseriesPoint {

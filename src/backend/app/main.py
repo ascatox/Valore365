@@ -219,6 +219,15 @@ def _apply_pending_migrations():
         logging.getLogger(__name__).info("auditor tables ensured")
     except Exception as exc:
         logging.getLogger(__name__).warning("Auditor migration check failed: %s", exc)
+    # price_bars_1d.adj_close: batch_upsert_price_bars_1d always writes it, so
+    # every price upsert would fail without it. Own transaction.
+    try:
+        with _engine.begin() as conn:
+            from .sql import load_sql
+            conn.execute(text(load_sql("migrations/add_price_bars_adj_close")))
+        logging.getLogger(__name__).info("price_bars_1d.adj_close ensured")
+    except Exception as exc:
+        logging.getLogger(__name__).warning("price_bars_1d.adj_close migration check failed: %s", exc)
 
 
 # ---------------------------------------------------------------------------

@@ -1,7 +1,8 @@
 from types import SimpleNamespace
 
 import app.copilot.snapshot as snapshot_module
-from app.copilot.snapshot import build_portfolio_snapshot_light
+from app.copilot.snapshot import build_portfolio_snapshot, build_portfolio_snapshot_light
+from app.copilot.streaming import _build_snapshot_guidance_block
 from app.copilot_tools import format_tools_for_provider, get_allowed_tool_names_for_page_context
 
 
@@ -164,3 +165,107 @@ def test_page_context_filters_available_tools():
     assert "get_monte_carlo" not in dashboard_names
     assert "get_monte_carlo" in fire_names
     assert "get_day_movers" in dashboard_names
+
+
+class _FullPerformanceService:
+    """One summary per period: 1y has a >= 365-day window (annualized values),
+    3m has a non-computable MWR, ytd fails entirely."""
+
+    def __init__(self, repo=None):
+        self.repo = repo
+        self.calls: list[str] = []
+
+    def get_performance_summary(self, portfolio_id: int, user_id: str, period: str):
+        self.calls.append(period)
+        if period == "ytd":
+            raise RuntimeError("no data")
+        if period == "1y":
+            return SimpleNamespace(
+                twr=SimpleNamespace(twr_pct=8.456, twr_annualized_pct=8.401),
+                mwr=SimpleNamespace(mwr_pct=9.123, mwr_annualized_pct=9.051, converged=True),
+            )
+        if period == "3m":
+            return SimpleNamespace(
+                twr=SimpleNamespace(twr_pct=2.5, twr_annualized_pct=None),
+                mwr=SimpleNamespace(mwr_pct=None, mwr_annualized_pct=None, converged=False),
+            )
+        return SimpleNamespace(
+            twr=SimpleNamespace(twr_pct=1.234, twr_annualized_pct=None),
+            mwr=SimpleNamespace(mwr_pct=1.5, mwr_annualized_pct=None, converged=True),
+        )
+
+
+def _assert_full_performance_section(perf: dict) -> None:
+    assert perf["twr_1m"] == 1.23
+    assert perf["mwr_1m"] == 1.5
+    assert perf["twr_3m"] == 2.5
+    assert perf["mwr_3m"] is None
+    assert perf["twr_1y"] == 8.46
+    assert perf["mwr_1y"] == 9.12
+    assert perf["twr_1y_annualized"] == 8.4
+    assert perf["mwr_1y_annualized"] == 9.05
+    # Annualized values only exist for windows >= 365 days.
+    for key in ("twr_1m_annualized", "mwr_1m_annualized", "twr_3m_annualized", "mwr_3m_annualized"):
+        assert key not in perf
+    # A failed period is omitted.
+    assert not any(key.endswith("ytd") or "_ytd_" in key for key in perf)
+    note = perf["performance_note"]
+    assert "PERIODO" in note and "non annualizzati" in note
+    assert "365 giorni" in note
+    assert "non calcolabile" in note
+
+
+def test_light_snapshot_performance_has_twr_mwr_annualized_and_note(monkeypatch):
+    services: list[_FullPerformanceService] = []
+
+    def _factory(repo):
+        service = _FullPerformanceService(repo)
+        services.append(service)
+        return service
+
+    monkeypatch.setattr("app.services.performance_service.PerformanceService", _factory)
+    monkeypatch.setattr(snapshot_module, "_load_holdings", lambda repo, portfolio_id, user_id: ["holding"])
+    monkeypatch.setattr(snapshot_module, "compute_weighted_ter", lambda holdings, repo: 0.22)
+
+    snapshot = build_portfolio_snapshot_light(_FakeRepo(), 1, "user-1", page_context="dashboard")
+
+    _assert_full_performance_section(snapshot["performance"])
+    # One summary per period, no extra calls.
+    assert services[0].calls == ["1m", "3m", "ytd", "1y"]
+
+
+def test_full_snapshot_performance_has_twr_mwr_annualized_and_note(monkeypatch):
+    monkeypatch.setattr(snapshot_module, "doctor_snapshot", lambda doctor: {})
+    monkeypatch.setattr(snapshot_module, "analyze_portfolio_health", lambda repo, pid, uid: None)
+    perf_service = _FullPerformanceService()
+
+    snapshot = build_portfolio_snapshot(_FakeRepo(), perf_service, 1, "user-1")
+
+    _assert_full_performance_section(snapshot["performance"])
+    assert perf_service.calls == ["1m", "3m", "ytd", "1y"]
+
+
+def test_performance_section_without_mwr_attributes_keeps_twr():
+    perf = snapshot_module.performance_snapshot(_FakePerformanceService(None), 1, "user-1")
+
+    assert perf["twr_1y"] == 12.34
+    assert perf["mwr_1y"] is None
+    assert "twr_1y_annualized" not in perf
+    assert "performance_note" in perf
+
+
+def test_performance_section_empty_when_all_periods_fail():
+    class _FailingService:
+        def get_performance_summary(self, portfolio_id, user_id, period):
+            raise RuntimeError("boom")
+
+    assert snapshot_module.performance_snapshot(_FailingService(), 1, "user-1") == {}
+
+
+def test_snapshot_guidance_skips_get_performance_when_performance_present():
+    guidance = _build_snapshot_guidance_block({"performance": {"twr_1m": 1.0, "mwr_1m": 1.2}})
+
+    assert "get_performance" in guidance
+    assert "MWR" in guidance
+
+    assert "get_performance" not in _build_snapshot_guidance_block({"positions": []})

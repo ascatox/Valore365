@@ -23,6 +23,7 @@ pass fail the suite).
 
 from __future__ import annotations
 
+import math
 from datetime import date, timedelta
 
 import pytest
@@ -705,3 +706,151 @@ def test_x_short_window_has_no_annualized_mwr():
     assert mwr.mwr_pct == pytest.approx(_cum_pct(_ref_xirr(ref_flows), 30), abs=PCT_TOL)
     assert mwr.mwr_pct == pytest.approx(2.0, abs=PCT_TOL)
     _assert_npv_residual(mwr, ref_flows)
+
+
+# --------------------------------------------------------------------------
+# S: short windows, annual IRR outside [-99%, +1000%]
+# --------------------------------------------------------------------------
+
+S_START = date(2026, 3, 2)
+
+# (days, end value) from 1000: the annualized rate is outside the solver band
+# (+5% a week ~ +1170%/yr, -2% a day ~ -99.94%/yr), so the MWR used to be null.
+S_CASES = [(7, 1050.0), (1, 1010.0), (1, 980.0), (30, 1250.0), (30, 650.0), (1, 900.0), (41, 1400.0)]
+
+
+@pytest.mark.parametrize("days,end_value", S_CASES)
+def test_s_single_flow_short_window_mwr_is_the_plain_period_return(days, end_value):
+    end = S_START + timedelta(days=days)
+    svc = _svc(_FakeRepo(S_START, {S_START: 1000.0, end: end_value}, [_cf(S_START, "deposit", 1000.0)]))
+    mwr = svc.calculate_mwr(1, UID, S_START, end)
+    # One flow in, one value out: the money-weighted period return is V_end / V_start - 1.
+    assert mwr.converged is True
+    assert mwr.mwr_pct == pytest.approx((end_value / 1000.0 - 1.0) * 100.0, abs=1e-4)
+    assert mwr.mwr_annualized_pct is None
+    assert mwr.multiple_roots is False
+
+
+def test_s_one_week_plus_five_percent():
+    end = S_START + timedelta(days=7)
+    svc = _svc(_FakeRepo(S_START, {S_START: 1000.0, end: 1050.0}, [_cf(S_START, "deposit", 1000.0)]))
+    mwr = svc.calculate_mwr(1, UID, S_START, end)
+    assert mwr.converged is True
+    assert mwr.mwr_pct == pytest.approx(5.0, abs=1e-4)
+    assert mwr.period_days == 7
+
+
+def test_s_short_window_with_a_flow_matches_the_reference_npv():
+    # Deposit after 3 days in a 10-day window, +8% overall: still far outside
+    # the annual band; the service root must zero the independent NPV.
+    dep, end = S_START + timedelta(days=3), S_START + timedelta(days=10)
+    svc = _svc(_FakeRepo(
+        S_START, {S_START: 1000.0, dep: 1530.0, end: 1620.0},
+        [_cf(S_START, "deposit", 1000.0), _cf(dep, "deposit", 500.0)],
+    ))
+    mwr = svc.calculate_mwr(1, UID, S_START, end)
+    assert mwr.converged is True
+    dated = [(S_START, -1000.0), (dep, -500.0), (end, 1620.0)]
+    rate = _service_rate(mwr)
+    assert rate > 10.0  # beyond +1000% a year
+    # Relative to the amounts: the rate is rebuilt from the 4-decimal mwr_pct.
+    assert abs(_ref_npv(rate, dated)) < 0.05
+
+
+def test_s_mwr_timeseries_has_no_null_points_on_a_short_window():
+    # +1.5% a day is ~ +22600% a year: the early points used to be null.
+    end = S_START + timedelta(days=10)
+    values = {S_START + timedelta(days=i): 1000.0 * (1.015 ** i) for i in range(11)}
+    svc = _svc(_FakeRepo(S_START, values, [_cf(S_START, "deposit", 1000.0)]))
+    points = svc.get_mwr_timeseries(1, UID, S_START, end)
+    assert len(points) == 11
+    for i, point in enumerate(points):
+        assert point.cumulative_mwr_pct is not None
+        assert point.cumulative_mwr_pct == pytest.approx((1.015 ** i - 1.0) * 100.0, abs=1e-4)
+
+
+def test_s_in_band_rates_are_unchanged():
+    # A root inside [-99%, +1000%] is still found by the original search.
+    flows = [(0.0, -1000.0), (182.0, -100.0), (365.0, 1210.0)]
+    svc = _svc(_fixture_b())
+    assert svc._solve_irr(flows) == svc._solve_irr_in_band(flows)
+    assert svc._solve_irr_detailed(flows)[0] == svc._solve_irr_in_band(flows)
+
+
+def test_s_cumulative_conversion_is_exact_for_extreme_rates():
+    week = 1.05 ** (365.0 / 7.0) - 1.0  # ~ +1170% a year
+    day_loss = 0.98 ** 365.0 - 1.0  # ~ -99.94% a year
+    assert PerformanceService._annual_rate_to_cumulative_pct(week, 7) == pytest.approx(5.0, abs=1e-6)
+    assert PerformanceService._annual_rate_to_cumulative_pct(day_loss, 1) == pytest.approx(-2.0, abs=1e-6)
+    assert PerformanceService._annual_rate_to_cumulative_pct(0.1, 365) == pytest.approx(10.0, abs=1e-9)
+    # -10% in one day: the annual rate rounds to -1.0 in floating point, the
+    # continuous rate ln(0.9) * 365 keeps it exact.
+    assert PerformanceService._log_rate_to_cumulative_pct(math.log(0.9) * 365.0, 1) == pytest.approx(-10.0, abs=1e-9)
+
+
+# --------------------------------------------------------------------------
+# R: residual balance receiving a large inflow (TWR denominator floor)
+# --------------------------------------------------------------------------
+
+R_START, R_WITHDRAW, R_BUY, R_END = date(2026, 3, 1), date(2026, 3, 6), date(2026, 3, 10), date(2026, 3, 20)
+R_RESIDUAL = 0.56
+
+
+def _fixture_r():
+    # 10000 deposited and kept as cash; 9999.44 withdrawn (0.56 left); a 10000
+    # buy funded by an implicit contribution of 9999.44, closing at 10015.
+    values = {}
+    for i in range((R_END - R_START).days + 1):
+        day = R_START + timedelta(days=i)
+        if day < R_WITHDRAW:
+            values[day] = 10000.0
+        elif day < R_BUY:
+            values[day] = R_RESIDUAL
+        else:
+            values[day] = 10015.0
+    history = [
+        _cf(R_START, "deposit", 10000.0),
+        _cf(R_WITHDRAW, "withdrawal", -(10000.0 - R_RESIDUAL)),
+        _cf(R_BUY, "buy", 10000.0),
+    ]
+    return _FakeRepo(R_START, values, history)
+
+
+def _ref_twr_daily_floor(values: dict[date, float], flows: dict[date, float], start: date, end: date) -> float:
+    """TWR in %: daily chain, r_t = (V_t - V_{t-1} - CF_t) / max(V_{t-1}, CF_t), 0 if V_{t-1} <= 0."""
+    growth = 1.0
+    day = start + timedelta(days=1)
+    while day <= end:
+        prev, curr, cf = values[day - timedelta(days=1)], values[day], flows.get(day, 0.0)
+        if prev > 0:
+            growth *= 1.0 + (curr - prev - cf) / max(prev, cf)
+        day += timedelta(days=1)
+    return (growth - 1.0) * 100.0
+
+
+def test_r_residual_balance_does_not_explode_the_twr():
+    repo = _fixture_r()
+    svc = _svc(repo)
+    flows, _ = svc._get_cashflows_with_fallback(1, UID, R_START, R_END)
+    by_day = {date.fromisoformat(d): a for d, a in _net_by_day(flows).items()}
+    assert by_day[R_BUY] == pytest.approx(10000.0 - R_RESIDUAL, abs=EUR_TOL)  # implicit contribution
+
+    twr = svc.calculate_twr(1, UID, R_START, R_END)
+    series = svc.get_twr_timeseries(1, UID, R_START, R_END)
+    exp = _ref_twr_daily_floor(repo.values, by_day, R_START, R_END)
+
+    # The 15 EUR intraday gain of the new money is ~0.15%, not 15 / 0.56 = +2678%.
+    assert exp == pytest.approx(15.0 / (10000.0 - R_RESIDUAL) * 100.0, abs=1e-6)
+    assert twr.twr_pct == pytest.approx(exp, abs=PCT_TOL)
+    assert series[-1].cumulative_twr_pct == pytest.approx(exp, abs=PCT_TOL)
+    assert twr.twr_pct == pytest.approx(series[-1].cumulative_twr_pct, abs=1e-4)
+    # Same rule in the monthly / drawdown pass (_build_monthly_returns).
+    monthly = svc.get_monthly_returns(1, UID, R_START, R_END)
+    assert monthly.cells[-1].return_pct == pytest.approx(exp, abs=PCT_TOL)
+
+
+def test_r_floor_leaves_ordinary_days_untouched():
+    # Deposit smaller than the previous balance: the plain formula (fixture B).
+    svc = _svc(_fixture_b())
+    twr = svc.calculate_twr(1, UID, B_START, B_END)
+    assert twr.twr_pct == pytest.approx(_ref_twr(1000.0, [(B_DEP, 100.0, 1100.0)], 1210.0), abs=PCT_TOL)

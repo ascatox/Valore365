@@ -160,8 +160,12 @@ def test_export_nets_transfers_and_reports_valuations():
     net = {row["date"]: row["amount_eur"] for row in export["net_flows_by_date"]}
     assert net == {START.isoformat(): 2000.0, FEB.isoformat(): 500.0, MAR.isoformat(): 500.0, MID.isoformat(): 0.0}
     vals = {row["date"]: row["value_eur"] for row in export["valuation_on_flow_dates"]}
+    # Start, end, every flow date and the day before each flow date after the
+    # start (the TWR denominator floor max(V(d-1), CF_d) reads it).
+    day_before = lambda d: (d - timedelta(days=1)).isoformat()  # noqa: E731
     assert vals == {START.isoformat(): 2000.0, FEB.isoformat(): 2520.0, MAR.isoformat(): 3030.0,
-                    MID.isoformat(): 3050.0, END.isoformat(): 3200.0}
+                    MID.isoformat(): 3050.0, END.isoformat(): 3200.0,
+                    day_before(FEB): 2000.0, day_before(MAR): 2520.0, day_before(MID): 3030.0}
     assert (export["valuation_start"], export["valuation_before_start"], export["valuation_end"]) == (2000.0, 0.0, 3200.0)
     assert export["portfolio_ids"] == [1, 2] and export["period"] == "custom"
     assert export["period_days"] == (END - START).days
@@ -299,4 +303,73 @@ def test_empty_portfolio_export_and_offline_auditor_agree_on_null_returns():
     assert export["service_results"]["mwr"]["mwr_pct"] is None
     result = auditor.audit(json.loads(json.dumps(export)))
     assert [(r["service"], r["auditor"]) for r in result["rows"]] == [(None, None), (None, None)]
+    assert result["ok"] is True
+
+
+# --- TWR denominator floor, short windows and zero start value ---
+
+R_START, R_WITHDRAW, R_BUY, R_END = date(2026, 3, 1), date(2026, 3, 6), date(2026, 3, 10), date(2026, 3, 20)
+
+
+def _residual_repo() -> _FakeRepo:
+    # 10000 in cash, 9999.44 withdrawn (0.56 left), then a 10000 buy funded by
+    # an implicit contribution of 9999.44 that closes at 10015.
+    return _FakeRepo(
+        values={4: {R_START: 10000.0, R_WITHDRAW: 0.56, R_BUY: 10015.0}},
+        cashflows={4: [_cf(R_START, "deposit", 10000.0), _cf(R_WITHDRAW, "withdrawal", -9999.44),
+                       _cf(R_BUY, "buy", 10000.0)]},
+        inception=R_START,
+    )
+
+
+def test_residual_balance_export_carries_the_day_before_and_auditor_agrees():
+    _, export = _export(_residual_repo(), ids=4, start_date=R_START, end_date=R_END)
+    vals = {row["date"]: row["value_eur"] for row in export["valuation_on_flow_dates"]}
+    assert vals[(R_BUY - timedelta(days=1)).isoformat()] == 0.56
+    assert vals[(R_WITHDRAW - timedelta(days=1)).isoformat()] == 10000.0
+
+    service_twr = export["service_results"]["twr"]["twr_pct"]
+    # 15 EUR earned by 9999.44 of new money, not 15 / 0.56 = +2678%.
+    assert service_twr == pytest.approx(15.0 / 9999.44 * 100.0, abs=1e-4)
+    result = auditor.audit(json.loads(json.dumps(export)))
+    assert result["rows"][0]["auditor"] == pytest.approx(service_twr, abs=1e-4)
+    assert result["ok"] is True
+
+
+def test_auditor_falls_back_to_the_plain_formula_without_the_day_before():
+    _, export = _export(_residual_repo(), ids=4, start_date=R_START, end_date=R_END)
+    old_style = json.loads(json.dumps(export))
+    flow_dates = {row["date"] for row in old_style["net_flows_by_date"]}
+    old_style["valuation_on_flow_dates"] = [
+        row for row in old_style["valuation_on_flow_dates"]
+        if row["date"] in flow_dates | {old_style["start_date"], old_style["end_date"]}
+    ]
+    twr = auditor.compute_twr(old_style)
+    # Without V(d-1) the sub-period keeps (V_d - V_e - CF) / V_e: the old, exploding value.
+    assert twr["twr_pct"] == pytest.approx(((10015.0 - 9999.44) / 0.56 - 1.0) * 100.0, rel=1e-6)
+
+
+@pytest.mark.parametrize("days,end_value", [(1, 980.0), (7, 1050.0), (30, 650.0), (1, 900.0)])
+def test_short_window_export_service_and_auditor_agree_on_the_mwr(days, end_value):
+    end = START + timedelta(days=days)
+    repo = _FakeRepo(values={5: {START: 1000.0, end: end_value}}, cashflows={5: [_cf(START, "deposit", 1000.0)]})
+    _, export = _export(repo, ids=5, start_date=START, end_date=end)
+
+    expected = (end_value / 1000.0 - 1.0) * 100.0
+    assert export["service_results"]["mwr"]["mwr_pct"] == pytest.approx(expected, abs=1e-4)
+    result = auditor.audit(json.loads(json.dumps(export)))
+    assert result["xirr"]["mwr_pct"] == pytest.approx(expected, abs=1e-6)
+    assert result["ok"] is True
+
+
+def test_zero_start_value_export_auditor_uses_the_same_mwr_window():
+    # Value 0 at the window start, first deposit on FEB: the service MWR moves
+    # its start (AUDIT-F2) and so does the independent XIRR.
+    repo = _FakeRepo(values={6: {FEB: 1000.0, END: 1100.0}}, cashflows={6: [_cf(FEB, "deposit", 1000.0)]})
+    _, export = _export(repo, ids=6, start_date=START, end_date=END)
+
+    assert export["service_results"]["mwr"]["start_date"] == FEB.isoformat()
+    result = auditor.audit(json.loads(json.dumps(export)))
+    assert result["xirr"]["start_date"] == FEB.isoformat()
+    assert result["xirr"]["mwr_pct"] == pytest.approx(10.0, abs=1e-6)
     assert result["ok"] is True

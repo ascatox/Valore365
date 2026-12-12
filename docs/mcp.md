@@ -183,8 +183,10 @@ con una sola lettura del riepilogo per periodo (`1m`, `3m`, `ytd`, `1y`):
   "non_calcolabile" | "errore_calcolo" | null}`), `mwr_multiple_roots` (`{periodo: bool|null}`, `null` se
   il servizio non lo fornisce);
 - `calculation_windows`: `{periodo: {start_date, end_date, period_days, twr_start_date, twr_end_date,
-  mwr_start_date, mwr_end_date}}` (`null` se il periodo è in errore), per verificare che TWR e MWR usino la
-  stessa finestra;
+  mwr_start_date, mwr_end_date, twr_period_days, mwr_period_days}}` (`null` se il periodo è in errore), per
+  verificare che TWR e MWR usino la stessa finestra. `period_days` è quello della finestra richiesta;
+  `twr_period_days` / `mwr_period_days` sono i giorni effettivi, più brevi quando il valore iniziale è 0 e
+  TWR e MWR partono dal primo versamento;
 - `implicit_contributions_eur` e `implicit_contributions_note` (invariati);
 - `performance_note`: spiegazione in italiano. Valori di fine giornata; i flussi del giorno di inizio sono
   inclusi nel valore iniziale; gli apporti impliciti sono trattati come versamenti esterni; l'aggregato è
@@ -654,14 +656,16 @@ in modo indipendente.
   (`_external_flows_from_history`) per attribuirli, e `consistency_check` verifica che l'unione
   coincida con la lista del servizio (conteggi e totali).
 - **Output:** `portfolio_ids`, `period` (`custom` con date esplicite), `start_date`, `end_date`,
-  `period_days`, `valuation_method` (`end_of_day; flows on start day included in start value; ACT/365`),
+  `period_days`, `valuation_method` (`end_of_day; flows on start day included in start value; ACT/365;
+  TWR flow-day return over max(value of the day before, net inflow)`),
   `generated_at`; `valuation_start`, `valuation_before_start`, `valuation_end`; `external_flows[]`
   (`date`, `amount_eur`, `side`, `source` = `transaction` | `cash_model`, `portfolio_id`,
   `synthetic_flow`, `in_twr_mwr` = false per i flussi del giorno iniziale, `reason` =
   `cash_shortfall_end_of_day` per gli apporti impliciti); `implicit_flows[]` (sottoinsieme della
   pagina) e `total_implicit_flows`; `net_flows_by_date[]` (somma fra portafogli: i trasferimenti fra
-  portafogli selezionati si annullano); `valuation_on_flow_dates[]` (inizio, fine e ogni data di
-  flusso); `service_results` (`twr`, `mwr` del servizio sullo stesso periodo); `data_quality`
+  portafogli selezionati si annullano); `valuation_on_flow_dates[]` (inizio, fine, ogni data di
+  flusso e il giorno precedente a ogni flusso successivo all'inizio, che il TWR legge per il pavimento del
+  denominatore); `service_results` (`twr`, `mwr` del servizio sullo stesso periodo); `data_quality`
   (`fx_missing` dal dettaglio della liquidità, `prices_missing` = date con valore nullo e capitale
   investito, `notes`); paginazione `total_flows`, `offset`, `limit` (max 500), `truncated`. Solo
   `external_flows` è paginato.
@@ -670,7 +674,11 @@ in modo indipendente.
   `offset` 0 e al massimo 200 flussi per restare sotto il limite di dimensione del risultato.
 - **Auditor offline:** `scripts/audit/twr_mwr_offline_auditor.py` (solo libreria standard). Legge
   l'export (file o stdin), ricalcola il TWR (prodotto dei rendimenti dei sottoperiodi sulle date di
-  flusso) e l'XIRR (bisezione propria sull'NPV, ACT/365, prospettiva dell'investitore), stampa il
+  flusso, con la stessa regola del servizio per il giorno del flusso: `r_d = (V_d − V_{d−1} − CF_d) /
+  max(V_{d−1}, CF_d)`; senza la valorizzazione di `d − 1` nell'export usa `(V_d − V_e − CF_d) / V_e`) e
+  l'XIRR (bisezione propria sull'NPV, ACT/365, prospettiva dell'investitore, stessa finestra del servizio;
+  senza radice fra i tassi annui della griglia, come nelle finestre brevi, cerca sul tasso continuo
+  `ln(1 + r)`), stampa il
   confronto con `service_results` (delta in punti percentuali, residuo NPV), segnala radici multiple
   dell'NPV ed esce con codice 1 se un delta supera 0,01 pp:
   `python scripts/audit/twr_mwr_offline_auditor.py export.json`.

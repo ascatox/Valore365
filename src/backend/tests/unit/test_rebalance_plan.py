@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import random
+from datetime import date
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -343,7 +345,7 @@ def test_tool_schema_exposes_mode_enum_with_rebalance_default():
 
 # --- REST preview route (shares the service, legacy semantics kept) -----------
 
-def _route_client(values: dict[str, float], targets: dict[str, float]):
+def _route_client(values: dict[str, float], targets: dict[str, float], repo=None, finance_client=None):
     from fastapi import APIRouter, FastAPI
     from fastapi.testclient import TestClient
 
@@ -351,12 +353,13 @@ def _route_client(values: dict[str, float], targets: dict[str, float]):
     from app.auth import AuthContext
     from app.rate_limit import require_auth_rate_limited
 
-    repo = _tool_repo(values, targets, cash=1000)  # portfolio cash is ignored by the preview
-    repo.get_quote_currencies_for_assets.return_value = {}
+    if repo is None:
+        repo = _tool_repo(values, targets, cash=1000)  # portfolio cash is ignored by the preview
+        repo.get_quote_currencies_for_assets.return_value = {}
     app = FastAPI()
     router = APIRouter(prefix="/api")
     register_rebalancing_routes(
-        router, repo, settings=MagicMock(), finance_client=MagicMock(),
+        router, repo, settings=MagicMock(), finance_client=finance_client or MagicMock(),
         historical_service=MagicMock(), ensure_target_allocation_enabled=lambda: None,
     )
     app.include_router(router)
@@ -415,3 +418,104 @@ def test_route_seed_9101_same_weights_as_target_drift_and_cash_never_spent():
     assert (items["AUDBD.MI"]["current_weight_pct"], items["AUDBD.MI"]["drift_pct"]) == (20.0, -20.0)
     assert out["summary"]["cash_input"] == 0
     assert out["summary"]["estimated_cash_residual"] == pytest.approx(0)
+
+
+# --- Foreign-quoted assets (TASK-41): priced in the base currency, not skipped --
+
+def _foreign_repo(quote_ccys: dict[str, str], fx_rows: list[dict], values=None, targets=None):
+    """SE15.L (GBX) and VTI (USD) held at 4000 / 6000 EUR, target 50/50; ids sorted by symbol."""
+    from app.repository._fx import FxTable
+
+    values = values if values is not None else {"SE15.L": 4000, "VTI": 6000}
+    targets = targets if targets is not None else {"SE15.L": 50, "VTI": 50}
+    repo = _tool_repo(values, targets, cash=0)
+    ids = {s: i for i, s in enumerate(sorted(set(values) | set(targets)), start=1)}
+    repo.get_quote_currencies_for_assets.return_value = {ids[s]: c for s, c in quote_ccys.items()}
+    repo.get_fx_table.side_effect = lambda currencies, base: FxTable(base, fx_rows)
+    symbol_by_id = {i: s for s, i in ids.items()}
+    repo.get_asset_pricing_symbol.side_effect = lambda aid, provider=None: SimpleNamespace(
+        asset_id=aid, symbol=symbol_by_id[aid], provider_symbol=symbol_by_id[aid],
+    )
+    return repo
+
+
+class _QuoteClient:
+    def __init__(self, prices: dict[str, float]) -> None:
+        self.prices = prices
+        self.calls: list[str] = []
+
+    def get_quote(self, symbol):
+        self.calls.append(symbol)
+        return SimpleNamespace(symbol=symbol, price=self.prices[symbol])
+
+
+_FX_ROWS = [
+    {"from_ccy": "USD", "to_ccy": "EUR", "price_date": date(2026, 12, 9), "rate": 0.95},
+    {"from_ccy": "USD", "to_ccy": "EUR", "price_date": date(2026, 12, 10), "rate": 0.90},
+    {"from_ccy": "GBP", "to_ccy": "EUR", "price_date": date(2026, 12, 10), "rate": 1.20},
+]
+
+
+def _assert_base_items(out):
+    for item in out["items"]:
+        assert item["trade_currency"] == "EUR"
+        assert item["gross_total"] == pytest.approx(item["quantity"] * item["price"], abs=0.01)
+
+
+def test_route_includes_foreign_quoted_assets_at_positions_price():
+    repo = _foreign_repo({"SE15.L": "GBX", "VTI": "USD"}, _FX_ROWS)
+    out = _preview(_route_client({}, {}, repo=repo), mode="rebalance")
+
+    items = {i["symbol"]: i for i in out["items"]}
+    assert set(items) == {"SE15.L", "VTI"}
+    assert (items["VTI"]["side"], items["VTI"]["gross_total"]) == ("sell", pytest.approx(1000))
+    assert (items["SE15.L"]["side"], items["SE15.L"]["gross_total"]) == ("buy", pytest.approx(1000))
+    # positions' market_price, already in base: 100 EUR, quantity = amount / price
+    assert items["VTI"]["price"] == pytest.approx(100) and items["VTI"]["quantity"] == pytest.approx(10)
+    assert not any("diversa da" in w for w in out["warnings"])
+    _assert_base_items(out)
+
+
+def test_route_latest_prices_convert_usd_and_pence_into_the_base():
+    repo = _foreign_repo({"SE15.L": "GBX", "VTI": "USD"}, _FX_ROWS)
+    client = _QuoteClient({"VTI": 110.0, "SE15.L": 9000.0})
+    out = _preview(_route_client({}, {}, repo=repo, finance_client=client), mode="rebalance", use_latest_prices=True)
+
+    items = {i["symbol"]: i for i in out["items"]}
+    # latest USD rate (0.90): 110 USD = 99 EUR; 9000 GBX = 90 GBP x 1.20 = 108 EUR
+    assert items["VTI"]["price"] == pytest.approx(99.0)
+    assert items["SE15.L"]["price"] == pytest.approx(108.0)
+    assert items["VTI"]["quantity"] == pytest.approx(1000 / 99.0, rel=1e-6)
+    assert items["SE15.L"]["quantity"] == pytest.approx(1000 / 108.0, rel=1e-6)
+    assert out["summary"]["proposed_buy_total"] == pytest.approx(1000, abs=0.01)
+    _assert_base_items(out)
+
+
+def test_route_latest_prices_pence_in_a_gbp_portfolio_use_the_factor_alone():
+    repo = _foreign_repo({"SE15.L": "GBX", "VTI": "USD"}, [
+        {"from_ccy": "USD", "to_ccy": "GBP", "price_date": date(2026, 12, 10), "rate": 0.80},
+    ])
+    repo.get_summary.return_value = repo.get_summary.return_value.model_copy(update={"base_currency": "GBP"})
+    client = _QuoteClient({"VTI": 125.0, "SE15.L": 9000.0})
+    out = _preview(_route_client({}, {}, repo=repo, finance_client=client), mode="rebalance", use_latest_prices=True)
+
+    items = {i["symbol"]: i for i in out["items"]}
+    assert items["SE15.L"]["price"] == pytest.approx(90.0)
+    assert items["VTI"]["price"] == pytest.approx(100.0)
+    assert {i["trade_currency"] for i in out["items"]} == {"GBP"}
+
+
+def test_route_latest_prices_without_fx_series_fall_back_to_positions_or_skip():
+    # VTI (USD) held, no USD series: positions' price, no provider call.
+    # NEW.L (GBX) targeted but not held, no GBP series: skipped.
+    repo = _foreign_repo(
+        {"NEW.L": "GBX", "VTI": "USD"}, [],
+        values={"VTI": 6000}, targets={"NEW.L": 50, "VTI": 50},
+    )
+    client = _QuoteClient({})
+    out = _preview(_route_client({}, {}, repo=repo, finance_client=client), mode="rebalance", use_latest_prices=True)
+
+    assert client.calls == []
+    assert any("VTI: cambio USD/EUR non disponibile" in w for w in out["warnings"])
+    assert any(w.startswith("NEW.L: prezzo non disponibile") for w in out["warnings"])
+    assert all(i["symbol"] != "NEW.L" for i in out["items"])

@@ -147,7 +147,8 @@ def test_fx_dated_after_the_movement_counts_as_missing():
 
     detail = _cash_balance_detail(base_currency="EUR", opening_cash_balance=0.0, rows=rows, fx_rows=fx)
 
-    assert detail.balance == 10.0
+    # Converted at the earliest stored rate (was 1.0: 10.0), still reported.
+    assert detail.balance == 9.0
     assert detail.fx_missing_currencies == ["USD"]
 
 

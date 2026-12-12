@@ -543,12 +543,13 @@ def execute_tool(
 
 # TASK-47: data gaps are reported in the tool output, never hidden.
 FX_MISSING_NOTE = (
-    "Cambio mancante per {ccys}: gli importi in queste valute sono convertiti a 1,0 "
-    "(liquidita'/costo) o le posizioni valutate al costo medio; i totali sono approssimati."
+    "Cambio mancante per {ccys} alla data di alcuni importi: usato il primo cambio disponibile, "
+    "i totali sono approssimati. Senza alcuna serie di cambio la liquidita' e' convertita a 1,0 "
+    "e le posizioni valutate al costo medio."
 )
 CASH_FX_MISSING_NOTE = (
-    "Liquidita' approssimata: manca il cambio per {ccys} alla data dei movimenti, "
-    "convertiti a 1,0."
+    "Liquidita' approssimata: manca il cambio per {ccys} alla data dei movimenti, usato il "
+    "primo cambio disponibile (1,0 se la valuta non ha alcuna serie di cambio)."
 )
 STALE_PRICE_NOTE = (
     "Quotazione ferma per {symbols}: il prezzo non si aggiorna da almeno {sessions} sedute "
@@ -716,7 +717,7 @@ PERFORMANCE_NOTE = (
     "sono inclusi nel valore iniziale. Gli apporti impliciti sono trattati come versamenti esterni. "
     "Per piu' portafogli il calcolo avviene sui valori e flussi combinati, non come media dei singoli. "
     "mwr_null_reason spiega un MWR nullo ('non_convergente', 'non_calcolabile', 'errore_calcolo'); "
-    "calculation_windows riporta le finestre effettive di TWR e MWR."
+    "calculation_windows riporta le finestre effettive di TWR e MWR (date e giorni)."
 )
 
 
@@ -779,6 +780,11 @@ def _get_performance(
             "twr_end_date": getattr(twr, "end_date", None),
             "mwr_start_date": getattr(mwr, "start_date", None),
             "mwr_end_date": getattr(mwr, "end_date", None),
+            # period_days is the requested window; TWR and MWR move their start
+            # to the first positive flow when the start value is 0 (AUDIT-F2),
+            # so their own day counts can be shorter.
+            "twr_period_days": getattr(twr, "period_days", None),
+            "mwr_period_days": getattr(mwr, "period_days", None),
         }
     result["implicit_contributions_eur"] = implicit
     result["implicit_contributions_note"] = (

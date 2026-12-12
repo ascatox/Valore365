@@ -13,6 +13,7 @@ from ..models import (
     TimeSeriesPoint,
 )
 from ._base import PositionDelta, _finite
+from ._fx import load_fx_table
 from ._scope import aggregate_identity, load_scope_portfolios, row_portfolio_id
 
 
@@ -101,46 +102,10 @@ class SummaryMixin:
                 for row in rows:
                     daily_by_asset[int(row["asset_id"])].append((row["price_date"], float(row["close"])))
 
-                fx_currencies = sorted(
-                    {
-                        meta.quote_currency
-                        for meta in asset_meta.values()
-                        if meta.quote_currency != base_currency
-                    }
-                )
-                fx_rows = []
-                if fx_currencies:
-                    fx_rows = conn.execute(
-                        text(
-                            """
-                            select from_ccy, price_date, rate::float8 as rate
-                            from fx_rates_1d
-                            where from_ccy = any(:from_ccy)
-                              and to_ccy = :to_ccy
-                            order by from_ccy asc, price_date asc
-                            """
-                        ),
-                        {"from_ccy": fx_currencies, "to_ccy": base_currency},
-                    ).mappings().all()
-
-            fx_series: dict[str, list[tuple[date, float]]] = defaultdict(list)
-            for row in fx_rows:
-                fx_series[str(row["from_ccy"])].append((row["price_date"], float(row["rate"])))
-            fx_dates = {ccy: [d for d, _ in series] for ccy, series in fx_series.items()}
-
-            def fx_rate_on_or_before(currency: str, day: date | None) -> float | None:
-                if currency == base_currency:
-                    return 1.0
-                if day is None:
-                    return None
-                series = fx_series.get(currency)
-                dates = fx_dates.get(currency)
-                if not series or not dates:
-                    return None
-                idx = bisect_right(dates, day) - 1
-                if idx < 0:
-                    return None
-                return series[idx][1]
+                # The shared FX rule (repository/_fx.py), as positions and
+                # the valuation fold: last rate on or before the day, the
+                # earliest stored one before the series starts.
+                fx = load_fx_table(conn, [meta.quote_currency for meta in asset_meta.values()], base_currency)
 
             _log = logging.getLogger(__name__)
 
@@ -229,8 +194,8 @@ class SummaryMixin:
                     _log.warning("day_change: asset %s has no meta, skipping", asset_id)
                     unmeasured.append(asset_id)
                     continue
-                current_fx = fx_rate_on_or_before(meta.quote_currency, current_day)
-                prev_fx = fx_rate_on_or_before(meta.quote_currency, prev_day)
+                current_fx = fx.rate(meta.quote_currency, current_day)
+                prev_fx = fx.rate(meta.quote_currency, prev_day)
                 if current_quote is None or current_day is None or current_fx is None:
                     _log.warning("day_change: asset %s no current quote/fx for %s on %s, skipping", asset_id, meta.quote_currency, current_day)
                     unmeasured.append(asset_id)
@@ -374,26 +339,10 @@ class SummaryMixin:
             ).mappings().all()
             provider_by_asset = {int(r["asset_id"]): str(r["provider_symbol"]) for r in provider_rows}
 
-            # Get latest FX rates for currency conversion
+            # FX through the shared rule (repository/_fx.py), at the date of
+            # each bar: the same rates as positions and the valuation fold.
             base_ccy = portfolio.base_currency
-            fx_currencies = sorted(
-                {meta.quote_currency for meta in asset_meta.values() if meta.quote_currency != base_ccy}
-            )
-            fx_rate_map: dict[str, float] = {}
-            if fx_currencies:
-                fx_rows = conn.execute(
-                    text(
-                        """
-                        select distinct on (from_ccy) from_ccy, rate::float8 as rate
-                        from fx_rates_1d
-                        where from_ccy = any(:from_ccy) and to_ccy = :to_ccy
-                        order by from_ccy, price_date desc
-                        """
-                    ),
-                    {"from_ccy": fx_currencies, "to_ccy": base_ccy},
-                ).mappings().all()
-                for r in fx_rows:
-                    fx_rate_map[str(r["from_ccy"])] = float(r["rate"])
+            fx = load_fx_table(conn, [meta.quote_currency for meta in asset_meta.values()], base_ccy)
 
         # Read the cash balance before the network fan-out below. Asking for a
         # connection after ~60s of blocking yfinance calls meant competing for
@@ -454,10 +403,9 @@ class SummaryMixin:
                     continue
                 close = asset_close[aid][idx]
                 meta = asset_meta.get(aid)
-                fx = 1.0
-                if meta and meta.quote_currency != base_ccy:
-                    fx = fx_rate_map.get(meta.quote_currency, 1.0)
-                mv += qty * close * fx
+                # Par (1.0, or the minor-unit factor) only without any series.
+                rate = fx.rate_or_par(meta.quote_currency, ts.date()) if meta else 1.0
+                mv += qty * close * rate
 
             points.append(IntradayTimeseriesPoint(
                 ts=ts.strftime('%Y-%m-%dT%H:%M:%S'),
@@ -518,22 +466,7 @@ class SummaryMixin:
                 {"asset_ids": asset_ids, "end_date": end_date},
             ).mappings().all()
 
-            fx_needed = sorted({meta.quote_currency for meta in assets.values() if meta.quote_currency != base_ccy})
-            fx_rows = []
-            if fx_needed:
-                fx_rows = conn.execute(
-                    text(
-                        """
-                        select from_ccy, price_date, rate::float8 as rate
-                        from fx_rates_1d
-                        where from_ccy = any(:from_ccy)
-                          and to_ccy = :to_ccy
-                          and price_date <= :end_date
-                        order by from_ccy asc, price_date asc
-                        """
-                    ),
-                    {"from_ccy": fx_needed, "to_ccy": base_ccy, "end_date": end_date},
-                ).mappings().all()
+            fx = load_fx_table(conn, [meta.quote_currency for meta in assets.values()], base_ccy)
 
         deltas_by_day: dict[date, list[tuple[int, PositionDelta]]] = defaultdict(list)
         for row in tx_rows:
@@ -551,10 +484,6 @@ class SummaryMixin:
         for row in price_rows:
             price_series[int(row["asset_id"])].append((row["price_date"], float(row["close"])))
 
-        fx_series: dict[str, list[tuple[date, float]]] = defaultdict(list)
-        for row in fx_rows:
-            fx_series[str(row["from_ccy"])].append((row["price_date"], float(row["rate"])))
-
         # Holdings per (portfolio, asset): an aggregate is the sum of its
         # portfolios, each valued exactly as on its own.
         holdings: dict[tuple[int, int], float] = defaultdict(float)
@@ -570,10 +499,7 @@ class SummaryMixin:
                     holdings[(pid, delta.asset_id)] -= delta.quantity
 
         price_index: dict[int, int] = {aid: -1 for aid in asset_ids}
-        current_price: dict[int, float | None] = {aid: None for aid in asset_ids}
-
-        fx_index: dict[str, int] = {ccy: -1 for ccy in fx_series.keys()}
-        current_fx: dict[str, float | None] = {ccy: None for ccy in fx_series.keys()}
+        current_price: dict[int, tuple[date, float] | None] = {aid: None for aid in asset_ids}
 
         points: list[TimeSeriesPoint] = []
         cursor = start_date
@@ -589,14 +515,7 @@ class SummaryMixin:
                 while idx + 1 < len(series) and series[idx + 1][0] <= cursor:
                     idx += 1
                 price_index[asset_id] = idx
-                current_price[asset_id] = series[idx][1] if idx >= 0 else None
-
-            for from_ccy, series in fx_series.items():
-                idx = fx_index[from_ccy]
-                while idx + 1 < len(series) and series[idx + 1][0] <= cursor:
-                    idx += 1
-                fx_index[from_ccy] = idx
-                current_fx[from_ccy] = series[idx][1] if idx >= 0 else None
+                current_price[asset_id] = series[idx] if idx >= 0 else None
 
             total_value = 0.0
             for (_, asset_id), qty in holdings.items():
@@ -605,16 +524,16 @@ class SummaryMixin:
                 meta = assets.get(asset_id)
                 if meta is None:
                     continue
-                px = current_price.get(asset_id)
-                if px is None:
+                bar = current_price.get(asset_id)
+                if bar is None:
                     continue
+                px_day, px = bar
 
-                if meta.quote_currency == base_ccy:
-                    fx_rate = 1.0
-                else:
-                    fx_rate = current_fx.get(meta.quote_currency)
-                    if fx_rate is None:
-                        continue
+                # The shared FX rule at the price date, as positions and the
+                # valuation fold; no series at all: not valued, as before.
+                fx_rate = fx.rate(meta.quote_currency, px_day)
+                if fx_rate is None:
+                    continue
 
                 total_value += qty * px * fx_rate
 

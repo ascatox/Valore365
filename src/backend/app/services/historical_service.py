@@ -1,4 +1,5 @@
 import logging
+import math
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
@@ -9,6 +10,7 @@ from ..finance_client import is_unpriceable_on_yahoo, make_finance_client, resol
 from ..models import AssetProviderSymbolCreate, DailyBackfillItem, DailyBackfillResponse, FxBackfillItem
 from ..price_validation import validate_fx_rate, validate_price_bar
 from ..repository import PortfolioRepository
+from ..repository._fx import fx_series_needed
 from .market_hours import completed_sessions_after
 
 logger = logging.getLogger(__name__)
@@ -37,6 +39,18 @@ def _last_close(bars) -> float | None:
     if not bars:
         return None
     return max(bars, key=lambda b: b.day).close
+
+
+def _adj_close(bar) -> float | None:
+    """The bar's dividend-adjusted close when usable (positive, finite), else None.
+
+    Bars without the attribute (other providers, test doubles) write null.
+    """
+    value = getattr(bar, "adj_close", None)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    value = float(value)
+    return value if math.isfinite(value) and value > 0 else None
 
 
 @dataclass
@@ -145,6 +159,11 @@ class HistoricalIngestionService:
             key=lambda b: b.day,
         )
         rows: list[dict] = []
+        # The jump check against the previous close only logs a warning (above
+        # price_validation_max_daily_change_pct), it never rejects a bar. So a
+        # raw first bar that differs by a few percent from a stored
+        # reference_close written as a dividend-adjusted close (history stored
+        # before raw closes were kept) is saved, and overwrites that history.
         previous_close: float | None = reference_close
         adjusted = 0
         range_tolerance_pct = self.settings.price_validation_ohlc_range_tolerance_pct
@@ -173,8 +192,12 @@ class HistoricalIngestionService:
                 # Widen the range so stored bars are always OHLC-consistent.
                 "high": max(bar.high, bar.open, bar.close),
                 "low": min(bar.low, bar.open, bar.close),
+                # Raw (split-adjusted, not dividend-adjusted) close: the
+                # valuation price. Dividends are cash transactions.
                 "close": bar.close,
                 "volume": bar.volume,
+                # Provider's dividend-adjusted close, informational only.
+                "adj_close": _adj_close(bar),
             })
             previous_close = bar.close
         if adjusted:
@@ -386,30 +409,41 @@ class HistoricalIngestionService:
                 context='single_asset',
             )
 
-            # FX rates if needed
+            # FX rates if needed: the series that converts the quote currency
+            # (GBX -> GBP series, none for GBX in a GBP portfolio).
             quote_ccys = self.repository.get_quote_currencies_for_assets([asset_id])
-            quote_ccy = quote_ccys.get(asset_id, '')
-            if quote_ccy and quote_ccy.upper() != base_currency.upper():
+            for fx_ccy in sorted(fx_series_needed([quote_ccys.get(asset_id)], base_currency)):
                 rates = client.get_daily_fx_rates(
-                    quote_ccy,
+                    fx_ccy,
                     base_currency,
                     outputsize=outputsize,
                     start_date=start_date.isoformat(),
                     end_date=end_date.isoformat(),
                 )
-                fx_rows = self._validate_fx_rows(rates, quote_ccy, base_currency, start_date, end_date)
+                fx_rows = self._validate_fx_rows(rates, fx_ccy, base_currency, start_date, end_date)
                 self.repository.batch_upsert_fx_rates_1d(
-                    from_ccy=quote_ccy,
+                    from_ccy=fx_ccy,
                     to_ccy=base_currency,
                     provider=provider,
                     rows=fx_rows,
                 )
                 logger.info(
                     'Single-asset FX backfill pair=%s/%s rates=%s',
-                    quote_ccy, base_currency, len(fx_rows),
+                    fx_ccy, base_currency, len(fx_rows),
                 )
         except Exception as exc:
             logger.error('Single-asset backfill failed asset_id=%s error=%s', asset_id, exc)
+
+    def _portfolio_trade_currencies(self, portfolio_id: int) -> list[str]:
+        """Trade currencies of the portfolio's transactions; [] for repositories without it."""
+        getter = getattr(self.repository, 'get_trade_currencies_for_portfolio', None)
+        if getter is None:
+            return []
+        try:
+            return [str(ccy) for ccy in (getter(portfolio_id) or []) if ccy]
+        except Exception as exc:
+            logger.warning('Unable to read trade currencies portfolio=%s error=%s', portfolio_id, exc)
+            return []
 
     def _previous_last_days(self, asset_ids: list[int]) -> dict[int, date]:
         """Latest stored bar date per asset (one query); {} for repositories without it."""
@@ -522,9 +556,15 @@ class HistoricalIngestionService:
                 provider, ','.join(a.provider_symbol for a in skipped),
             )
 
-        needed_fx = sorted({
-            ccy for ccy in quote_ccy_by_asset.values() if ccy and ccy.upper() != base_currency.upper()
-        })
+        # FX series to download, same window as the bars: quote currencies of
+        # the assets and trade currencies of the transactions (a trade-only
+        # currency would otherwise get just the last days of the daily sync),
+        # mapped to the series that converts them (GBX -> GBP, none for GBX
+        # in a GBP portfolio).
+        needed_fx = sorted(fx_series_needed(
+            [*quote_ccy_by_asset.values(), *self._portfolio_trade_currencies(portfolio_id)],
+            base_currency,
+        ))
 
         # Provider calls are network-bound and independent: run them
         # concurrently, then validate and write sequentially as before.

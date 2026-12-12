@@ -13,6 +13,8 @@ from typing import Any
 
 from sqlalchemy import text
 
+from ..currency import fx_series_currency
+
 _RUN_COLUMNS = (
     "id, trigger, status, started_at, finished_at, steps, "
     "assets_requested, assets_updated, assets_failed, error"
@@ -39,6 +41,25 @@ def _short(value: str | None) -> str | None:
         return None
     value = str(value)
     return value if len(value) <= MAX_ERROR_CHARS else value[:MAX_ERROR_CHARS] + "…"
+
+
+def fx_pairs_from_currencies(rows) -> list[tuple[str, str]]:
+    """(from, to) FX pairs to request for (currency, base currency) rows.
+
+    Every currency goes through fx_series_currency: minor units ask for the
+    major series (GBX into EUR -> GBP/EUR, providers don't serve GBX), none
+    when no series is needed (same currency, GBX into GBP). None or empty
+    currencies are skipped, duplicates removed; sorted.
+    """
+    pairs: set[tuple[str, str]] = set()
+    for ccy, base in rows:
+        if not ccy or not base:
+            continue
+        base_code = str(base).strip().upper()
+        major = fx_series_currency(str(ccy), base_code)
+        if major:
+            pairs.add((major, base_code))
+    return sorted(pairs)
 
 
 class MarketDataSyncMixin:
@@ -208,7 +229,11 @@ class MarketDataSyncMixin:
     # --- currencies in use --------------------------------------------------
 
     def get_fx_pairs_in_use(self) -> list[tuple[str, str]]:
-        """(from, to) pairs needed by the portfolios: trade or quote currency -> base currency."""
+        """(from, to) pairs needed by the portfolios: trade or quote currency -> base currency.
+
+        Currencies are mapped to the FX series that converts them
+        (fx_pairs_from_currencies): GBX -> GBP, no pair for GBX in GBP.
+        """
         with self.engine.begin() as conn:
             rows = conn.execute(
                 text(
@@ -232,5 +257,26 @@ class MarketDataSyncMixin:
                     """
                 )
             ).mappings().all()
-        return [(str(r["from_ccy"]), str(r["to_ccy"])) for r in rows]
+        return fx_pairs_from_currencies((r["from_ccy"], r["to_ccy"]) for r in rows)
+
+    def get_trade_currencies_for_portfolio(self, portfolio_id: int) -> list[str]:
+        """Distinct trade currencies (uppercase) of a portfolio's transactions.
+
+        The caller has already checked ownership (backfill_daily reads the
+        base currency with the user first).
+        """
+        with self.engine.begin() as conn:
+            rows = conn.execute(
+                text(
+                    """
+                    select distinct upper(trade_currency) as ccy
+                    from transactions
+                    where portfolio_id = :portfolio_id
+                      and trade_currency is not null and trade_currency <> ''
+                    order by 1
+                    """
+                ),
+                {"portfolio_id": portfolio_id},
+            ).mappings().all()
+        return [str(r["ccy"]) for r in rows]
 
