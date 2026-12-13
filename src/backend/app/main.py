@@ -458,6 +458,8 @@ register_internal_routes(
     router,
     settings=settings,
     market_data_sync=RuntimeDependencyProxy(lambda: market_data_sync),
+    # TASK-100: la manutenzione della valuta di quotazione anche con il token (workflow GitHub).
+    realign_service=RuntimeDependencyProxy(lambda: quote_currency_realign),
 )
 register_auditor_internal_routes(
     router,

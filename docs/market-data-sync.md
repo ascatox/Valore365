@@ -10,7 +10,7 @@ partire da cinque inneschi:
 | `startup` | all'avvio del backend, in background, se l'ultima sincronizzazione riuscita è precedente all'ultima seduta conclusa |
 | `scheduler` | job giornaliero interno delle barre (`DAILY_BARS_SCHEDULER_*`), se l'istanza è sveglia |
 | `manual` | riservato a chiamate dirette del servizio (script, shell) |
-| `admin_rebuild` | pagina Admin → "Manutenzione dati di mercato" → "Riscarica 2000 giorni" (ricostruzione dello storico, vedi sotto) |
+| `admin_rebuild` | pagina Admin → "Manutenzione dati di mercato" → "Riscarica 2000 giorni", oppure workflow "Market Data Maintenance" con `rebuild_days` (ricostruzione dello storico, vedi sotto) |
 
 Lo scheduler interno da solo non basta: su Render l'istanza può essere sospesa e il job salta. Un
 aggiornamento mancato si recupera al successivo avvio o al successivo trigger esterno.
@@ -61,12 +61,16 @@ a tempo costante). Senza token configurato rispondono `404` (disattivati); token
 
 | Endpoint | Risposte |
 |---|---|
-| `POST /api/internal/market-data/sync` | `202 {run_id, status: "running"}` (run avviata in background); `409 {code: "already_running", run_id}`; `200 {status: "up_to_date", last_successful_price_sync}` se non serve. `?force=true` esegue comunque |
+| `POST /api/internal/market-data/sync` | `202 {run_id, status: "running"}` (run avviata in background); `409 {code: "already_running", run_id}`; `200 {status: "up_to_date", last_successful_price_sync}` se non serve. `?force=true` esegue comunque. `?lookback_days=N` (30–2000, altrimenti `422`): ricostruzione dello storico, la stessa run di `POST /api/admin/market-data/rebuild-history` (trigger `admin_rebuild`, finestra forzata, ignora `needs_sync` e `force`), `202 {run_id, status: "running", lookback_days}` |
 | `GET /api/internal/market-data/sync/status` | ultima run (con i passi), run in corso, ultima riuscita, `needs_sync`, asset in ritardo (solo simbolo, ultima barra, sedute mancate, ultimo errore) |
+| `GET /api/internal/maintenance/quote-currency` | anteprima della valuta di quotazione, nessuna scrittura: la stessa risposta di `GET /api/admin/assets/quote-currency` |
+| `POST /api/internal/maintenance/quote-currency/apply` | body `{asset_ids: [int]}` (1–500): la stessa risposta e la stessa logica di `POST /api/admin/assets/quote-currency/apply` (piano ricalcolato lato server, 2000 giorni di cambi per le nuove coppie) |
 
-Rate limit per IP (finestra 1 ora): `POST` 10, `status` 240, autenticazioni fallite 30 (un token valido
-non viene mai bloccato dagli errori altrui). Le risposte contengono solo conteggi e simboli, mai dati
-degli utenti.
+Rate limit per IP (finestra 1 ora): `POST` 10 (condiviso con l'anteprima e l'applicazione della valuta
+di quotazione, che interrogano il provider per ogni asset), `status` 240, autenticazioni fallite 30 (un
+token valido non viene mai bloccato dagli errori altrui). Il token viene verificato prima di
+`lookback_days` e del body: senza token configurato la risposta è sempre `404`. Le risposte contengono
+solo conteggi, id e simboli degli asset, mai dati degli utenti.
 
 ## Ricostruzione dello storico e valuta di quotazione (area Admin, TASK-100)
 
@@ -86,6 +90,45 @@ limitata da `MARKET_DATA_SYNC_MAX_LOOKBACK_DAYS`. Il trigger `admin_rebuild` ric
 `database/migrations/20261212_01_market_data_sync_admin_rebuild.sql` (idempotente, applicata anche
 all'avvio del backend). `scripts/realign_quote_currency.py` resta come alternativa da terminale per la
 valuta di quotazione (stessa logica, `src/backend/app/services/quote_currency_realign.py`).
+
+## Manutenzione da GitHub Actions (senza sessione admin, TASK-100)
+
+Le stesse azioni della card Admin, per chi ha accesso solo a GitHub: workflow
+`.github/workflows/market-data-maintenance.yml` ("Market Data Maintenance"), solo avvio manuale, con gli
+stessi secrets del workflow giornaliero (`VALORE365_API_BASE_URL`, `MARKET_DATA_SYNC_TOKEN`) e lo stesso
+gruppo di concorrenza `market-data-sync` (i due workflow non si sovrappongono mai; GitHub tiene al
+massimo un'esecuzione in attesa per gruppo, quindi conviene non avviarlo a ridosso delle 22:40 / 06:15 UTC).
+
+Input:
+
+| Input | Valori | Effetto |
+|---|---|---|
+| `mode` | `preview` (default) / `apply` | `preview`: solo anteprima. `apply`: anteprima e poi applicazione |
+| `asset_ids` | vuoto (default) o id separati da virgola, es. `12,34` | con `apply`: gli asset da applicare; vuoto = tutte le modifiche dell'anteprima. Id fuori dall'anteprima vengono inviati comunque (il server ricalcola il piano e li riporta come non applicati con il motivo) |
+| `rebuild_days` | `0` (default) o 30–2000 | giorni di barre e cambi da riscaricare per tutti gli asset in portafoglio (trigger `admin_rebuild`); `0` = nessuna ricostruzione |
+
+Passi: risveglio dell'API → anteprima (sempre; conferma anche che il backend su Render ha questa
+versione) → applicazione se `mode=apply` e ci sono modifiche → ricostruzione se `rebuild_days > 0`, con
+attesa fino a 40 minuti (stato ogni 20 secondi; con `409` segue la sincronizzazione già in corso e
+avvisa se non è una ricostruzione). Il job fallisce se la ricostruzione è `failed`, avvisa con un warning
+se è `partial` o se alcune coppie di cambi non sono state scaricate.
+
+Procedura consigliata (Actions → "Market Data Maintenance" → "Run workflow"):
+
+1. `mode=preview`, `rebuild_days=0`: leggere le annotazioni `CAMBIO id=… simbolo=… provider_symbol=…
+   EUR -> GBX portafogli=N` e `SALTATO id=… simbolo=… motivo=…` (riepilogo con i conteggi in testa,
+   tabelle complete nel riepilogo del job).
+2. `mode=apply`, `asset_ids` vuoto (o gli id scelti), `rebuild_days=2000`: applica la valuta di
+   quotazione, scarica 2000 giorni di cambi per le nuove coppie e poi riscarica 2000 giorni di barre e
+   cambi per tutti gli asset. Rieseguire è sicuro: l'aggiornamento è condizionale e la ricostruzione
+   riscrive gli stessi dati.
+
+Gli esiti escono come annotazioni (`::notice::`, `::warning::`, `::error::`, sotto i 200 caratteri): il
+runner di GitHub ne registra al massimo 10 per tipo e per passo, quindi l'anteprima è divisa su due passi
+(riepilogo + 9 asset, poi altri 10) e oltre i 18 asset un'ultima annotazione elenca gli id restanti;
+l'elenco completo resta nel log e nel riepilogo del job. Errori distinti: `Endpoint non ancora presente`
+(rotta assente, `{"detail": "Not Found"}`: il deploy su Render con questa versione non è ancora attivo),
+`Endpoint disattivato (404)` (token non impostato su Render), `Token rifiutato (401)`, `Rate limit (429)`.
 
 ## MCP
 

@@ -22,7 +22,10 @@ GET  /api/admin/market-data/rebuild-history
     corso, ultima riuscita, asset in ritardo).
 
 Nessun limite di frequenza aggiuntivo (come gli altri endpoint admin): le
-operazioni lunghe passano dal lock della sincronizzazione.
+operazioni lunghe passano dal lock della sincronizzazione. Le stesse azioni sono
+esposte con il token della sincronizzazione in routes_internal.py (workflow
+GitHub "Market Data Maintenance"), con le stesse risposte
+(quote_currency_preview_payload / quote_currency_apply_payload).
 """
 
 from __future__ import annotations
@@ -66,6 +69,40 @@ def _change(change) -> AdminQuoteCurrencyChange:
     )
 
 
+# Serializzazione condivisa con gli endpoint interni (routes_internal.py): stesse risposte.
+
+
+def quote_currency_preview_payload(plan) -> AdminQuoteCurrencyPreview:
+    """Risposta dell'anteprima da un RealignmentPlan."""
+    return AdminQuoteCurrencyPreview(
+        provider=plan.provider,
+        candidates=plan.candidates,
+        changes=[_change(c) for c in plan.changes],
+        skipped=[
+            AdminQuoteCurrencySkipped(
+                asset_id=s.asset_id, symbol=s.symbol, provider_symbol=s.provider_symbol or None, reason=s.reason,
+            )
+            for s in plan.skipped
+        ],
+    )
+
+
+def quote_currency_apply_payload(result) -> AdminQuoteCurrencyApplyResult:
+    """Risposta dell'applicazione da un RealignmentResult."""
+    return AdminQuoteCurrencyApplyResult(
+        requested=len(result.requested),
+        applied=[_change(c) for c in result.applied],
+        applied_count=len(result.applied),
+        not_applied=result.not_applied,
+        portfolios_affected=len(result.portfolio_ids),
+        fx_days=result.fx.days,
+        fx_pairs_requested=[f"{f}/{t}" for f, t in result.fx.pairs],
+        fx_pairs_updated=result.fx.updated,
+        fx_pairs_no_data=result.fx.no_data,
+        fx_pairs_failed=result.fx.failed,
+    )
+
+
 def register_admin_maintenance_routes(router: APIRouter, *, realign_service, market_data_sync) -> None:
     @router.get(QUOTE_CURRENCY_PATH, response_model=AdminQuoteCurrencyPreview, responses=_ADMIN_ERRORS)
     def preview_quote_currency_realignment(
@@ -77,17 +114,7 @@ def register_admin_maintenance_routes(router: APIRouter, *, realign_service, mar
             "admin quote_currency preview provider=%s candidates=%s changes=%s skipped=%s",
             plan.provider, plan.candidates, len(plan.changes), len(plan.skipped),
         )
-        return AdminQuoteCurrencyPreview(
-            provider=plan.provider,
-            candidates=plan.candidates,
-            changes=[_change(c) for c in plan.changes],
-            skipped=[
-                AdminQuoteCurrencySkipped(
-                    asset_id=s.asset_id, symbol=s.symbol, provider_symbol=s.provider_symbol or None, reason=s.reason,
-                )
-                for s in plan.skipped
-            ],
-        )
+        return quote_currency_preview_payload(plan)
 
     @router.post(QUOTE_CURRENCY_APPLY_PATH, response_model=AdminQuoteCurrencyApplyResult, responses=_ADMIN_ERRORS)
     def apply_quote_currency_realignment(
@@ -95,19 +122,7 @@ def register_admin_maintenance_routes(router: APIRouter, *, realign_service, mar
         _auth: AuthContext = Depends(require_admin),
     ) -> AdminQuoteCurrencyApplyResult:
         """Applica il riallineamento agli asset scelti, ricalcolando il piano lato server."""
-        result = realign_service.apply(payload.asset_ids)
-        return AdminQuoteCurrencyApplyResult(
-            requested=len(result.requested),
-            applied=[_change(c) for c in result.applied],
-            applied_count=len(result.applied),
-            not_applied=result.not_applied,
-            portfolios_affected=len(result.portfolio_ids),
-            fx_days=result.fx.days,
-            fx_pairs_requested=[f"{f}/{t}" for f, t in result.fx.pairs],
-            fx_pairs_updated=result.fx.updated,
-            fx_pairs_no_data=result.fx.no_data,
-            fx_pairs_failed=result.fx.failed,
-        )
+        return quote_currency_apply_payload(realign_service.apply(payload.asset_ids))
 
     @router.post(REBUILD_HISTORY_PATH, status_code=202, responses={**_ADMIN_ERRORS, 409: {"model": ErrorResponse}})
     def rebuild_market_data_history(
