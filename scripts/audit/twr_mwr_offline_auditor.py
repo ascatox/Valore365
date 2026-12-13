@@ -12,9 +12,9 @@ Standalone (standard library only, no app imports). Reads the JSON produced by
   grows by (V_{d-1} / V_e) * (1 + r_d), r_d = (V_d - V_{d-1} - CF_d) /
   max(V_{d-1}, CF_d) (denominator floor for a large inflow on a tiny residual
   balance); with V_{d-1} >= CF_d, or without the valuation of d - 1 in the
-  export, it is the plain (V_d - V_e - CF_d) / V_e. Like the service, when the
-  start value is <= 0 the chain starts on the first day with a positive net
-  flow.
+  export, it is the plain (V_d - V_e - CF_d) / V_e, and with V_{d-1} <= 0
+  (value wiped out) it is 0. Like the service, when the start value is <= 0
+  the chain starts on the first day with a positive net flow.
 - XIRR: own bisection on the NPV, ACT/365, investor perspective
   (-start value, -deposits, +withdrawals, +end value), converted into the
   period return (1 + r) ** (days / 365) - 1, on the same window as the TWR.

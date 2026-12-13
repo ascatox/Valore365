@@ -16,6 +16,8 @@ Input: the JSON produced by ``build_performance_audit_export`` / the MCP tool
   exceeds the balance of the day before (a large deposit on a residual of a
   few euros). With V_{d-1} >= CF_d this is the plain (V_d - V_e - CF_d) / V_e,
   which is also used when the export has no valuation of d - 1 (older exports).
+  A V_{d-1} <= 0 (value wiped out inside the sub-period) gives growth 0: the
+  TWR of a window that includes a total loss stays -100%.
   Like the service, when the start value is <= 0 the chain starts on the
   first day with a positive net flow.
 - XIRR: own bisection on the NPV, ACT/365, investor perspective
@@ -90,7 +92,11 @@ def compute_twr(export: dict[str, Any]) -> dict[str, Any]:
         cf = flows.get(day, 0.0)
         if prev_value > 0:
             day_before = values.get(day - timedelta(days=1))
-            if day_before is not None and 0 < day_before < cf:
+            if day_before is not None and day_before <= 0:
+                # Value wiped out inside the sub-period: the daily chain has a
+                # factor 0 on that day, whatever the flow of this day.
+                growth = 0.0
+            elif day_before is not None and day_before < cf:
                 # Inflow larger than the balance of the day before: the day's
                 # return is measured on the inflow (denominator floor).
                 growth = (day_before / prev_value) * (1.0 + (value - day_before - cf) / cf)

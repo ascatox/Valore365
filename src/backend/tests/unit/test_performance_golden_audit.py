@@ -854,3 +854,71 @@ def test_r_floor_leaves_ordinary_days_untouched():
     svc = _svc(_fixture_b())
     twr = svc.calculate_twr(1, UID, B_START, B_END)
     assert twr.twr_pct == pytest.approx(_ref_twr(1000.0, [(B_DEP, 100.0, 1100.0)], 1210.0), abs=PCT_TOL)
+
+
+def test_r_flow_day_growth_floor_and_plain_formula_are_unchanged():
+    growth = PerformanceService._twr_flow_day_growth
+    # Large inflow on a 0.56 residual: the day's return is measured on the inflow.
+    inflow = 10000.0 - R_RESIDUAL
+    assert growth(10000.0, R_RESIDUAL, 10015.0, inflow) == pytest.approx(
+        (R_RESIDUAL / 10000.0) * ((10015.0 - R_RESIDUAL) / inflow), rel=1e-12
+    )
+    # V(d-1) >= CF: plain (V_d - V_e - CF) / V_e.
+    assert growth(1000.0, 1000.0, 1210.0, 100.0) == pytest.approx(1.0 + (1210.0 - 1000.0 - 100.0) / 1000.0)
+
+
+# --------------------------------------------------------------------------
+# Z: total loss, then a new deposit (the chained TWR stays -100%)
+# --------------------------------------------------------------------------
+
+Z_START, Z_LOSS, Z_DEP, Z_END = date(2026, 5, 4), date(2026, 5, 8), date(2026, 5, 12), date(2026, 5, 20)
+
+
+def _fixture_z():
+    # 1000 invested, worth exactly 0 on Z_LOSS (no flow that day); a new 1000
+    # deposit on Z_DEP closes at 1010; the new money then gains 1% by Z_END.
+    steps = {Z_START: 1000.0, Z_LOSS: 0.0, Z_DEP: 1010.0, Z_END: 1020.10}
+    values = {Z_START + timedelta(days=i): _step(steps, Z_START + timedelta(days=i))
+              for i in range((Z_END - Z_START).days + 1)}
+    history = [_cf(Z_START, "deposit", 1000.0), _cf(Z_DEP, "deposit", 1000.0)]
+    return _FakeRepo(Z_START, values, history)
+
+
+def test_z_flow_day_growth_is_zero_after_a_total_loss():
+    growth = PerformanceService._twr_flow_day_growth
+    # Tester's numbers: the plain formula read 1 + (1010 - 1000 - 1000) / 1000 = 0.01.
+    assert growth(1000.0, 0.0, 1010.0, 1000.0) == 0.0
+    # Whatever the flow of day d (deposit, none, withdrawal) and for V(d-1) < 0.
+    assert growth(1000.0, 0.0, 0.0, 0.0) == 0.0
+    assert growth(1000.0, 0.0, 400.0, -100.0) == 0.0
+    assert growth(1000.0, -5.0, 1010.0, 1000.0) == 0.0
+    # Day before not known: the plain formula.
+    assert growth(1000.0, None, 1010.0, 1000.0) == pytest.approx(0.01, abs=1e-12)
+
+
+@pytest.mark.parametrize("end", [Z_DEP, Z_END])
+def test_z_total_loss_keeps_summary_and_chart_at_minus_100(end):
+    repo = _fixture_z()
+    svc = _svc(repo)
+    twr = svc.calculate_twr(1, UID, Z_START, end)
+    series = svc.get_twr_timeseries(1, UID, Z_START, end)
+    flows = {Z_DEP: 1000.0}
+
+    assert _ref_twr_daily_floor(repo.values, flows, Z_START, end) == pytest.approx(-100.0)
+    assert twr.start_date == Z_START.isoformat()
+    assert twr.twr_pct == -100.0
+    assert series[-1].cumulative_twr_pct == twr.twr_pct
+    assert twr.twr_annualized_pct is None
+
+
+def test_z_window_after_the_loss_starts_on_the_deposit():
+    # Value 0 at the window start: the start moves to the deposit day and the
+    # new money's +1% is measured on its own (the earlier loss is outside).
+    svc = _svc(_fixture_z())
+    start = Z_LOSS + timedelta(days=1)
+    twr = svc.calculate_twr(1, UID, start, Z_END)
+    series = svc.get_twr_timeseries(1, UID, start, Z_END)
+
+    assert twr.start_date == Z_DEP.isoformat()
+    assert twr.twr_pct == pytest.approx(1.0, abs=1e-4)
+    assert series[-1].cumulative_twr_pct == pytest.approx(twr.twr_pct, abs=1e-4)

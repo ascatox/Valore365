@@ -181,9 +181,15 @@ fine giornata. La convenzione è esplicitata in `performance_note` e `valuation_
   `_build_monthly_returns` e `calculate_twr`. In quest'ultimo il sottoperiodo dal giorno di evento `e` al
   giorno di flusso `d` cresce di `(V_{d−1}/V_e)·(1 + r_d)`, con le valorizzazioni di `d − 1` lette nella
   stessa query. L'export diagnostico riporta anche le valorizzazioni di `d − 1`. Senza di esse l'auditor
-  offline usa la formula precedente. `calculate_mwr` non cambia.
+  offline usa la formula precedente. `calculate_mwr` non cambia. Con `V_{d−1} ≤ 0` (valore azzerato nel
+  sottoperiodo, senza flussi) la crescita è 0 qualunque sia il flusso di `d`, come nella catena giornaliera
+  (fattore 0 il giorno dell'azzeramento, `r = 0` dopo): 1.000 € persi del tutto, poi un nuovo versamento di
+  1.000 € che chiude a 1.010 € danno −100% nel riepilogo come nel grafico (prima −99%), servizio e auditor
+  offline.
 - **Test.** `test_r_residual_balance_does_not_explode_the_twr` (TWR = ultimo punto della serie
-  giornaliera), `test_residual_balance_export_carries_the_day_before_and_auditor_agrees`.
+  giornaliera), `test_residual_balance_export_carries_the_day_before_and_auditor_agrees`,
+  `test_z_*` in `test_performance_golden_audit.py`,
+  `test_total_loss_export_service_and_auditor_agree_on_minus_100`.
 
 ### AUDIT-F2b — Serie MWR e MWR annuale senza la regola di finestra di `calculate_mwr`
 

@@ -349,6 +349,38 @@ def test_auditor_falls_back_to_the_plain_formula_without_the_day_before():
     assert twr["twr_pct"] == pytest.approx(((10015.0 - 9999.44) / 0.56 - 1.0) * 100.0, rel=1e-6)
 
 
+Z_START, Z_LOSS, Z_DEP, Z_END = date(2026, 5, 4), date(2026, 5, 8), date(2026, 5, 12), date(2026, 5, 20)
+
+
+def _total_loss_repo() -> _FakeRepo:
+    # 1000 invested, worth exactly 0 on Z_LOSS (no flow), a new 1000 deposit
+    # on Z_DEP that closes at 1010.
+    return _FakeRepo(
+        values={7: {Z_START: 1000.0, Z_LOSS: 0.0, Z_DEP: 1010.0}},
+        cashflows={7: [_cf(Z_START, "deposit", 1000.0), _cf(Z_DEP, "deposit", 1000.0)]},
+        inception=Z_START,
+    )
+
+
+def test_total_loss_export_service_and_auditor_agree_on_minus_100():
+    _, export = _export(_total_loss_repo(), ids=7, start_date=Z_START, end_date=Z_END)
+    vals = {row["date"]: row["value_eur"] for row in export["valuation_on_flow_dates"]}
+    assert vals[(Z_DEP - timedelta(days=1)).isoformat()] == 0.0
+
+    assert export["service_results"]["twr"]["twr_pct"] == -100.0
+    result = auditor.audit(json.loads(json.dumps(export)))
+    assert result["rows"][0]["auditor"] == pytest.approx(-100.0, abs=1e-9)
+    assert result["ok"] is True
+    # Without V(d-1) (older exports) the auditor keeps the plain formula: 1 + (1010 - 2000) / 1000.
+    flow_dates = {row["date"] for row in export["net_flows_by_date"]}
+    old_style = json.loads(json.dumps(export))
+    old_style["valuation_on_flow_dates"] = [
+        row for row in old_style["valuation_on_flow_dates"]
+        if row["date"] in flow_dates | {old_style["start_date"], old_style["end_date"]}
+    ]
+    assert auditor.compute_twr(old_style)["twr_pct"] == pytest.approx(-99.0, abs=1e-9)
+
+
 @pytest.mark.parametrize("days,end_value", [(1, 980.0), (7, 1050.0), (30, 650.0), (1, 900.0)])
 def test_short_window_export_service_and_auditor_agree_on_the_mwr(days, end_value):
     end = START + timedelta(days=days)
