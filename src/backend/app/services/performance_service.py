@@ -287,6 +287,9 @@ class PerformanceService:
     # inflow lands on a tiny residual balance (a few euros left after a
     # withdrawal): the intraday gain of the new money is then measured on the
     # money itself, not on the residual (15 EUR / 0.56 EUR would read +2700%).
+    # A value that drops to 0 gives a factor 0 on that day and r = 0 on every
+    # later day while V_{t-1} <= 0: over a window that includes a total loss the
+    # chained TWR stays -100%, even after new deposits.
 
     @staticmethod
     def _daily_twr_return(prev_value: float, curr_value: float, cf_amount: float) -> float:
@@ -305,12 +308,17 @@ class PerformanceService:
         and end_value V_d, which includes the flow cf_amount. Equal to the
         product of the daily returns from e+1 to d: (V_{d-1} / V_e) * (1 + r_d).
         With V_{d-1} >= cf_amount this is exactly (V_d - cf_amount) / V_e; the
-        day before is only read when the floor applies. Without a positive
-        V_{d-1} (missing prices, or not known) the subperiod keeps the plain
-        formula.
+        day before only matters when the floor applies or when it is <= 0. A
+        known V_{d-1} <= 0 means the value was wiped out inside the subperiod:
+        the daily chain has a factor 0 on that day (and r = 0 on every day
+        after it), so the growth is 0 whatever the flow of day d. Without
+        V_{d-1} (not known) the subperiod keeps the plain formula.
         """
-        if value_before is not None and 0.0 < value_before < cf_amount:
-            return (value_before / start_value) * ((end_value - value_before) / cf_amount)
+        if value_before is not None:
+            if value_before <= 0.0:
+                return 0.0
+            if value_before < cf_amount:
+                return (value_before / start_value) * ((end_value - value_before) / cf_amount)
         return 1.0 + (end_value - start_value - cf_amount) / start_value
 
     @staticmethod
@@ -449,7 +457,7 @@ class PerformanceService:
         # One valuation query for every day this calculation can touch: the start,
         # the end, every cashflow day in between (the subperiod loop below and
         # the start day it may move to) and the day before each of them (the
-        # denominator floor of _twr_flow_day_growth).
+        # denominator floor and the wiped-out check of _twr_flow_day_growth).
         values = self._values(
             portfolio_id,
             user_id,

@@ -328,8 +328,9 @@ non toglie punti.
   `PortfolioSummary.price_fallback_symbols`. I tool `get_positions`, `get_portfolio_summary`,
   `get_cash_balance` (e gli aggregati `get_aggregate_summary` / `get_aggregate_positions`) espongono
   i campi e una `data_quality_note` in italiano solo quando c'è qualcosa da segnalare.
-  `quote_currency` dei listing `.L` da riallineare alla valuta del provider con
-  `scripts/realign_quote_currency.py`, poi backfill giornaliero dei portafogli coinvolti (TASK-41).
+  `quote_currency` dei listing `.L` da riallineare alla valuta del provider da Admin → Manutenzione
+  dati di mercato (anteprima, poi applicazione esplicita; in alternativa
+  `scripts/realign_quote_currency.py`), poi "Riscarica 2000 giorni" di prezzi e cambi (TASK-41, TASK-100).
 - **Freschezza dei prezzi e barre giornaliere (TASK-53):**
   - *Da dove arriva il prezzo:* `market_price` e `price_date` vengono dall'ultima barra di
     `price_bars_1d`; i `price_ticks` servono alla variazione giornaliera. Le barre erano scritte solo

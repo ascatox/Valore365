@@ -14,3 +14,4 @@ export * from './aggregate';
 export * from './tribunalTypes';
 export * from './tribunal';
 export * from './auditor';
+export * from './adminMaintenance';

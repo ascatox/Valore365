@@ -2,6 +2,10 @@
 """
 TASK-41: riallinea assets.quote_currency alla valuta del listing sul provider.
 
+Alternativa da terminale all'area Admin (Admin → Manutenzione dati di mercato →
+Valuta di quotazione degli asset): stessa logica, in
+src/backend/app/services/quote_currency_realign.py.
+
 Gli asset creati prima della correzione hanno quote_currency = valuta base del
 portafoglio (EUR) anche quando il provider li quota in GBP, USD o pence (GBp):
 SE15.L a 87,73 GBP veniva letto come 87,73 EUR, sottostimando valore e TWR/MWR.
@@ -12,10 +16,11 @@ come l'app), la normalizza (GBp -> GBX) ed elenca gli asset la cui
 quote_currency salvata è diversa.
 
 Default dry-run: non scrive nulla. --apply aggiorna SOLO assets.quote_currency
-di quelle righe: transazioni, prezzi e cambi salvati non cambiano (le
-transazioni restano nella loro trade_currency). Dopo --apply va eseguito il
-backfill giornaliero di ogni portafoglio coinvolto, per scaricare lo storico
-FX delle nuove coppie (lo script stampa le chiamate da fare).
+di quelle righe (dove vale ancora il valore letto): transazioni, prezzi e cambi
+salvati non cambiano (le transazioni restano nella loro trade_currency). Poi
+scarica 2000 giorni di storico FX delle coppie richieste dalle nuove valute.
+Le chiusure giornaliere si riscaricano da Admin → "Riscarica 2000 giorni"
+(oppure con il backfill giornaliero di ogni portafoglio: lo script stampa le chiamate).
 
 Uso (con le stesse variabili d'ambiente del backend: DATABASE_URL, FINANCE_PROVIDER):
 
@@ -29,8 +34,7 @@ from __future__ import annotations
 
 import argparse
 import sys
-from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from collections.abc import Iterable
 from pathlib import Path
 
 
@@ -39,60 +43,15 @@ BACKEND_SRC = ROOT / "src" / "backend"
 if str(BACKEND_SRC) not in sys.path:
     sys.path.insert(0, str(BACKEND_SRC))
 
-from app.currency import normalize_provider_currency  # noqa: E402
+from app.services.quote_currency_realign import (  # noqa: E402
+    FX_HISTORY_DAYS,
+    QuoteCurrencyChange,
+    QuoteCurrencyRealignService,
+    affected_portfolios,
+    plan_realignment,
+)
 
-
-@dataclass(frozen=True)
-class QuoteCurrencyChange:
-    asset_id: int
-    symbol: str
-    provider_symbol: str
-    stored: str
-    provider: str
-    portfolio_ids: tuple[int, ...]
-
-    @property
-    def portfolios(self) -> int:
-        return len(self.portfolio_ids)
-
-
-def plan_realignment(
-    assets: Iterable[Mapping],
-    provider_currency_by_asset: Mapping[int, str | None],
-) -> list[QuoteCurrencyChange]:
-    """Asset la cui quote_currency salvata differisce dalla valuta del provider.
-
-    ``assets``: righe con id, symbol, quote_currency e, facoltativi,
-    provider_symbol e portfolio_ids. ``provider_currency_by_asset``: asset id
-    -> valuta grezza del provider ('GBp', 'usd', None...). Nessuna modifica
-    se la valuta del provider manca o non è valida (None, '', codici non a 3
-    lettere) o coincide con quella salvata. Funzione pura: niente DB né rete.
-    """
-    changes: list[QuoteCurrencyChange] = []
-    for asset in assets:
-        asset_id = int(asset["id"])
-        provider_ccy = normalize_provider_currency(provider_currency_by_asset.get(asset_id))
-        if provider_ccy is None:
-            continue
-        stored = str(asset.get("quote_currency") or "").strip().upper()
-        if provider_ccy == stored:
-            continue
-        symbol = str(asset.get("symbol") or "")
-        changes.append(
-            QuoteCurrencyChange(
-                asset_id=asset_id,
-                symbol=symbol,
-                provider_symbol=str(asset.get("provider_symbol") or symbol),
-                stored=stored,
-                provider=provider_ccy,
-                portfolio_ids=tuple(sorted({int(pid) for pid in (asset.get("portfolio_ids") or [])})),
-            )
-        )
-    return changes
-
-
-def affected_portfolios(changes: Iterable[QuoteCurrencyChange]) -> list[int]:
-    return sorted({pid for change in changes for pid in change.portfolio_ids})
+__all__ = ["QuoteCurrencyChange", "affected_portfolios", "backfill_instructions", "plan_realignment"]
 
 
 def backfill_instructions(portfolio_ids: Iterable[int]) -> list[str]:
@@ -102,37 +61,6 @@ def backfill_instructions(portfolio_ids: Iterable[int]) -> list[str]:
     ]
 
 
-def _load_candidates(engine, provider: str, asset_id: int | None, limit: int) -> list[dict]:
-    from sqlalchemy import text
-
-    sql = """
-        select a.id,
-               a.symbol,
-               a.quote_currency,
-               coalesce(aps.provider_symbol, a.symbol) as provider_symbol,
-               array_agg(distinct u.portfolio_id order by u.portfolio_id) as portfolio_ids
-        from (
-            select t.asset_id, t.portfolio_id from transactions t where t.asset_id is not null
-            union
-            select pta.asset_id, pta.portfolio_id from portfolio_target_allocations pta
-        ) u
-        join assets a on a.id = u.asset_id
-        left join asset_provider_symbols aps
-          on aps.asset_id = a.id
-         and aps.provider = :provider
-    """
-    params: dict = {"provider": provider}
-    if asset_id is not None:
-        sql += " where a.id = :asset_id"
-        params["asset_id"] = asset_id
-    sql += " group by a.id, a.symbol, a.quote_currency, aps.provider_symbol order by a.id asc"
-    if limit and limit > 0:
-        sql += " limit :limit"
-        params["limit"] = limit
-    with engine.begin() as conn:
-        return [dict(r) for r in conn.execute(text(sql), params).mappings().all()]
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(description="Riallinea assets.quote_currency alla valuta del provider (TASK-41)")
     parser.add_argument("--apply", action="store_true", help="Salva le modifiche (default: dry-run)")
@@ -140,40 +68,28 @@ def main() -> int:
     parser.add_argument("--limit", type=int, default=0, help="Numero massimo di asset candidati (0 = nessun limite)")
     args = parser.parse_args()
 
-    from sqlalchemy import text
-
     from app.config import get_settings
     from app.db import engine
-    from app.finance_client import is_unpriceable_on_yahoo, make_finance_client
+    from app.repository import PortfolioRepository
+    from app.services.historical_service import HistoricalIngestionService
 
     settings = get_settings()
-    provider = settings.finance_provider.strip().lower()
-    finance_client = make_finance_client(settings)
+    repo = PortfolioRepository(engine)
+    service = QuoteCurrencyRealignService(settings, repo, HistoricalIngestionService(settings, repo))
 
-    rows = _load_candidates(engine, provider, args.asset_id, args.limit)
-    if not rows:
+    plan = service.preview([args.asset_id] if args.asset_id is not None else None, limit=args.limit)
+    if not plan.candidates:
         print("Nessun asset usato in transazioni o allocazioni target.")
         return 0
 
-    print(f"Asset candidati: {len(rows)} (provider={provider})")
-    provider_currency_by_asset: dict[int, str | None] = {}
-    for row in rows:
-        asset_id = int(row["id"])
-        provider_symbol = str(row["provider_symbol"])
-        if is_unpriceable_on_yahoo(provider, provider_symbol):
-            print(f"[SKIP] asset_id={asset_id} symbol={row['symbol']} reason=solo_isin_senza_simbolo_provider")
-            continue
-        try:
-            raw = finance_client.get_asset_info(provider_symbol).currency
-        except Exception as exc:  # un asset in errore non ferma gli altri
-            print(f"[SKIP] asset_id={asset_id} provider_symbol={provider_symbol} reason=errore_provider ({exc})")
-            continue
-        if normalize_provider_currency(raw) is None:
-            print(f"[SKIP] asset_id={asset_id} provider_symbol={provider_symbol} reason=valuta_provider_assente ({raw!r})")
-            continue
-        provider_currency_by_asset[asset_id] = raw
+    print(f"Asset candidati: {plan.candidates} (provider={plan.provider})")
+    for skipped in plan.skipped:
+        print(
+            f"[SKIP] asset_id={skipped.asset_id} symbol={skipped.symbol} "
+            f"provider_symbol={skipped.provider_symbol} reason={skipped.reason}"
+        )
 
-    changes = plan_realignment(rows, provider_currency_by_asset)
+    changes = plan.changes
     if not changes:
         print("Nessuna quote_currency da riallineare.")
         return 0
@@ -190,31 +106,24 @@ def main() -> int:
         print("Rilancia con --apply per salvare.")
         return 0
 
-    applied: list[QuoteCurrencyChange] = []
-    with engine.begin() as conn:
-        for change in changes:
-            result = conn.execute(
-                text(
-                    """
-                    update assets
-                       set quote_currency = :new_ccy
-                     where id = :asset_id
-                       and upper(trim(quote_currency)) = :old_ccy
-                    """
-                ),
-                {"new_ccy": change.provider, "asset_id": change.asset_id, "old_ccy": change.stored},
-            )
-            if result.rowcount:
-                applied.append(change)
-            else:
-                print(f"[SKIP] asset_id={change.asset_id} reason=quote_currency_cambiata_nel_frattempo")
+    applied = service.apply_changes(changes)
+    applied_ids = {c.asset_id for c in applied}
+    for change in changes:
+        if change.asset_id not in applied_ids:
+            print(f"[SKIP] asset_id={change.asset_id} reason=quote_currency_cambiata_nel_frattempo")
 
     portfolio_ids = affected_portfolios(applied)
     print(f"Done (APPLY). aggiornati={len(applied)} portafogli_coinvolti={len(portfolio_ids)}")
+    fx = service.download_fx_history(applied, days=FX_HISTORY_DAYS)
+    if fx.pairs:
+        print(
+            f"Storico FX ({fx.days} giorni): coppie={','.join(f'{f}/{t}' for f, t in fx.pairs)} "
+            f"aggiornate={len(fx.updated)} senza_dati={len(fx.no_data)} fallite={len(fx.failed)}"
+        )
     if portfolio_ids:
         print(
-            "Ora esegui il backfill giornaliero di ogni portafoglio coinvolto (come proprietario), "
-            "per scaricare lo storico FX delle nuove coppie:"
+            "Per riscrivere anche le chiusure giornaliere: Admin → Manutenzione dati di mercato → "
+            "Riscarica 2000 giorni, oppure il backfill giornaliero di ogni portafoglio coinvolto (come proprietario):"
         )
         for line in backfill_instructions(portfolio_ids):
             print(line)

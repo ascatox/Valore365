@@ -13,6 +13,7 @@ import {
   IconUsersGroup,
   IconShieldCheck,
 } from '@tabler/icons-react';
+import { MarketDataMaintenanceCard } from '../components/admin/MarketDataMaintenanceCard';
 import { PageHeader } from '../components/layout/PageHeader';
 import { PageLayout } from '../components/layout/PageLayout';
 import { getAdminUsageSummary, type AdminUsageSummary } from '../services/api';
@@ -299,6 +300,8 @@ export function AdminPage() {
         )}
 
         {summary && <AuditorAdminSection />}
+
+        {summary && <MarketDataMaintenanceCard />}
       </Stack>
     </PageLayout>
   );

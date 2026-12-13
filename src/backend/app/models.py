@@ -1,7 +1,7 @@
 from datetime import date, datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, PositiveInt
 
 
 TransactionSide = Literal['buy', 'sell', 'deposit', 'withdrawal', 'dividend', 'fee', 'interest']
@@ -80,6 +80,54 @@ class AdminUsageSummary(BaseModel):
     analyzer_runs_7d: int = Field(ge=0)
     analyzer_unique_visitors_7d: int = Field(ge=0)
     public_instant_analyzer_tracked: bool = True
+
+
+# --- Admin: manutenzione dei dati di mercato (TASK-41 / TASK-100) ---
+
+class AdminQuoteCurrencyChange(BaseModel):
+    asset_id: int
+    symbol: str
+    provider_symbol: str
+    stored: str
+    provider: str
+    portfolio_count: int = Field(ge=0)
+
+
+class AdminQuoteCurrencySkipped(BaseModel):
+    asset_id: int
+    symbol: str
+    provider_symbol: str | None = None
+    reason: str
+
+
+class AdminQuoteCurrencyPreview(BaseModel):
+    provider: str
+    candidates: int = Field(ge=0)
+    changes: list[AdminQuoteCurrencyChange]
+    skipped: list[AdminQuoteCurrencySkipped]
+
+
+class AdminQuoteCurrencyApplyRequest(BaseModel):
+    # Solo id: il piano (valute comprese) viene ricalcolato lato server.
+    asset_ids: list[PositiveInt] = Field(min_length=1, max_length=500)
+
+
+class AdminQuoteCurrencyNotApplied(BaseModel):
+    asset_id: int
+    reason: str
+
+
+class AdminQuoteCurrencyApplyResult(BaseModel):
+    requested: int = Field(ge=0)
+    applied: list[AdminQuoteCurrencyChange]
+    applied_count: int = Field(ge=0)
+    not_applied: list[AdminQuoteCurrencyNotApplied]
+    portfolios_affected: int = Field(ge=0)
+    fx_days: int = Field(ge=0)
+    fx_pairs_requested: list[str]
+    fx_pairs_updated: list[str]
+    fx_pairs_no_data: list[str]
+    fx_pairs_failed: list[str]
 
 
 class PortfolioCreate(BaseModel):

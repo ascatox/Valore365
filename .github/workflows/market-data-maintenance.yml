@@ -1,0 +1,486 @@
+name: Market Data Maintenance
+
+# TASK-100: manutenzione dei dati di mercato in produzione senza sessione admin,
+# con gli endpoint interni e il token della sincronizzazione (TASK-54):
+#   1. anteprima del riallineamento della valuta di quotazione (sempre, nessuna scrittura);
+#   2. con mode=apply, applicazione delle modifiche (tutte o solo asset_ids) e
+#      2000 giorni di cambi per le nuove coppie;
+#   3. con rebuild_days > 0, ricostruzione dello storico (barre e cambi, finestra
+#      forzata di rebuild_days giorni, trigger 'admin_rebuild') e attesa dell'esito.
+# Gli esiti escono come annotazioni (::notice::, ::warning::, ::error::) e nel
+# riepilogo del job. Uso: docs/market-data-sync.md, "Manutenzione da GitHub Actions".
+#
+# Secrets richiesti (gli stessi di market-data-sync.yml):
+#   VALORE365_API_BASE_URL  es. https://valore365.onrender.com (senza /api)
+#   MARKET_DATA_SYNC_TOKEN  stesso valore della variabile su Render
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "preview = solo anteprima (nessuna scrittura); apply = applica la valuta di quotazione"
+        type: choice
+        options:
+          - preview
+          - apply
+        default: preview
+      asset_ids:
+        description: "Solo con apply: id degli asset separati da virgola (vuoto = tutte le modifiche dell'anteprima)"
+        type: string
+        required: false
+        default: ""
+      rebuild_days:
+        description: "Giorni di storico (barre e cambi) da riscaricare: 0 = nessuna ricostruzione, altrimenti 30-2000"
+        type: string
+        required: false
+        default: "0"
+
+# Stesso gruppo di market-data-sync.yml: i due workflow non si sovrappongono mai.
+concurrency:
+  group: market-data-sync
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  maintenance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      API_BASE_URL: ${{ secrets.VALORE365_API_BASE_URL }}
+      SYNC_TOKEN: ${{ secrets.MARKET_DATA_SYNC_TOKEN }}
+      # Input sempre via env, mai interpolati negli script.
+      MODE: ${{ inputs.mode }}
+      ASSET_IDS_INPUT: ${{ inputs.asset_ids }}
+      REBUILD_DAYS_INPUT: ${{ inputs.rebuild_days }}
+
+    steps:
+      - name: Check configuration and inputs
+        id: config
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "${API_BASE_URL}" || -z "${SYNC_TOKEN}" ]]; then
+            echo "::error::Secrets VALORE365_API_BASE_URL e MARKET_DATA_SYNC_TOKEN obbligatori (docs/market-data-sync.md)"
+            exit 1
+          fi
+          case "${MODE}" in
+            preview|apply) ;;
+            *) echo "::error::mode non valido: usare preview o apply"; exit 1 ;;
+          esac
+
+          days="${REBUILD_DAYS_INPUT//[[:space:]]/}"
+          days="${days:-0}"
+          if [[ ! "${days}" =~ ^[0-9]{1,5}$ ]]; then
+            echo "::error::rebuild_days non valido: 0 (nessuna ricostruzione) oppure un intero tra 30 e 2000"
+            exit 1
+          fi
+          days=$((10#${days}))
+          if (( days != 0 && (days < 30 || days > 2000) )); then
+            echo "::error::rebuild_days=${days} fuori intervallo: 0 oppure un intero tra 30 e 2000"
+            exit 1
+          fi
+
+          ids_raw="${ASSET_IDS_INPUT//[[:space:]]/}"
+          ids_json="[]"
+          if [[ -n "${ids_raw}" ]]; then
+            if [[ "${MODE}" != "apply" ]]; then
+              echo "::warning::asset_ids ignorati con mode=preview"
+            fi
+            IFS=',' read -r -a parts <<< "${ids_raw}"
+            ids=()
+            for part in "${parts[@]}"; do
+              [[ -z "${part}" ]] && continue
+              if [[ ! "${part}" =~ ^[0-9]{1,10}$ ]] || (( 10#${part} == 0 )); then
+                echo "::error::asset_ids non valido: '${part:0:20}' non è un id intero positivo (es. 12,34)"
+                exit 1
+              fi
+              ids+=("$((10#${part}))")
+            done
+            if (( ${#ids[@]} == 0 )); then
+              echo "::error::asset_ids non contiene id (es. 12,34; vuoto = tutte le modifiche dell'anteprima)"
+              exit 1
+            fi
+            ids_json="$(printf '%s\n' "${ids[@]}" | jq -s -c 'unique')"
+            if (( $(jq 'length' <<< "${ids_json}") > 500 )); then
+              echo "::error::asset_ids: al massimo 500 id per esecuzione"
+              exit 1
+            fi
+          fi
+          echo "rebuild_days=${days}" >> "$GITHUB_OUTPUT"
+          echo "asset_ids=${ids_json}" >> "$GITHUB_OUTPUT"
+          echo "Configurazione: mode=${MODE} asset_ids=${ids_json} rebuild_days=${days}"
+
+      - name: Wake up the API (Render cold start)
+        shell: bash
+        run: |
+          set -euo pipefail
+          base="${API_BASE_URL%/}"
+          delay=5
+          deadline=$((SECONDS + 180))
+          attempt=1
+          while true; do
+            code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 "${base}/api/health" || true)"
+            if [[ "${code}" == "200" ]]; then
+              echo "API raggiungibile (tentativo ${attempt})"
+              break
+            fi
+            if (( SECONDS >= deadline )); then
+              echo "::error::API non raggiungibile dopo circa 3 minuti (ultimo HTTP ${code})"
+              exit 1
+            fi
+            echo "health HTTP ${code}: nuovo tentativo tra ${delay}s"
+            sleep "${delay}"
+            delay=$(( delay * 2 > 40 ? 40 : delay * 2 ))
+            attempt=$(( attempt + 1 ))
+          done
+
+      # Sempre, anche con apply o solo rebuild_days: conferma che il backend ha questa versione
+      # (un backend vecchio ignorerebbe lookback_days e avvierebbe una sincronizzazione normale).
+      - name: Quote currency preview
+        id: preview
+        shell: bash
+        run: |
+          set -euo pipefail
+          base="${API_BASE_URL%/}"
+          url="${base}/api/internal/maintenance/quote-currency"
+          for attempt in 1 2; do
+            # Il token passa a curl da stdin (-K -): mai sulla riga di comando né nel log.
+            code="$(printf 'header = "Authorization: Bearer %s"\n' "${SYNC_TOKEN}" \
+              | curl -sS -K - --max-time 600 -o preview.json -w '%{http_code}' "${url}" || true)"
+            echo "GET anteprima: HTTP ${code} (tentativo ${attempt})"
+            # Un solo nuovo tentativo se il servizio non ha risposto (anteprima in sola lettura).
+            if [[ "${attempt}" == "1" && "${code}" =~ ^(000|502|503|504)$ ]]; then
+              sleep 15
+              continue
+            fi
+            break
+          done
+          case "${code}" in
+            200) ;;
+            404)
+              if jq -e '(.detail? // null) == "Not Found"' preview.json >/dev/null 2>&1; then
+                echo "::error::Endpoint non ancora presente: il deploy su Render con questa versione non è ancora attivo"
+              elif jq -e '(.error.code? // null) == "not_found"' preview.json >/dev/null 2>&1; then
+                echo "::error::Endpoint disattivato (404): MARKET_DATA_SYNC_TOKEN non impostato su Render"
+              else
+                echo "::error::Risposta 404 inattesa: controllare VALORE365_API_BASE_URL"
+              fi
+              exit 1
+              ;;
+            401) echo "::error::Token rifiutato (401): MARKET_DATA_SYNC_TOKEN diverso da quello su Render"; exit 1 ;;
+            429) echo "::error::Rate limit degli endpoint interni (429): riprovare tra un'ora"; exit 1 ;;
+            *)
+              echo "::error::Risposta inattesa dall'anteprima (HTTP ${code})"
+              jq -c '.error // .' preview.json 2>/dev/null | cut -c1-300 || true
+              exit 1
+              ;;
+          esac
+
+          provider="$(jq -r '.provider' preview.json)"
+          candidates="$(jq -r '.candidates' preview.json)"
+          changes="$(jq '.changes | length' preview.json)"
+          skipped="$(jq '.skipped | length' preview.json)"
+          echo "changes=${changes}" >> "$GITHUB_OUTPUT"
+
+          # Una riga per asset (prima i CAMBIO, poi i SALTATO), sotto i 200 caratteri, nel log per intero.
+          jq -r '
+            def cut($n): tostring | gsub("[\r\n]"; " ") | if length > $n then .[0:$n - 1] + "…" else . end;
+            (.changes[] | "CAMBIO id=\(.asset_id) simbolo=\(.symbol | cut(30)) provider_symbol=\(.provider_symbol | cut(30)) \(.stored | cut(8)) -> \(.provider | cut(8)) portafogli=\(.portfolio_count)" | cut(190)),
+            (.skipped[] | "SALTATO id=\(.asset_id) simbolo=\(.symbol | cut(30)) motivo=\(.reason | cut(100))" | cut(190))
+          ' preview.json > preview-lines.txt
+          echo "Anteprima, elenco completo ($(wc -l < preview-lines.txt) asset):"
+          cat preview-lines.txt
+
+          # Annotazioni: il runner ne registra al massimo 10 per tipo e per passo.
+          # Qui il riepilogo e i primi 9 asset, i successivi nel passo "Quote currency preview (more assets)".
+          jq -r '"::notice::" + ("ANTEPRIMA provider=\(.provider | tostring | .[0:20]) candidati=\(.candidates) da cambiare=\(.changes | length) saltati=\(.skipped | length) (nessuna scrittura)" | gsub("%"; "%25"))' preview.json
+          sed -n '1,9{s/%/%25/g;s/^/::notice::/;p}' preview-lines.txt
+
+          {
+            echo "### Anteprima valuta di quotazione"
+            echo ""
+            echo "provider: ${provider}, candidati: ${candidates}, da cambiare: ${changes}, saltati: ${skipped}"
+            echo ""
+            if (( changes > 0 )); then
+              echo "| id | simbolo | provider_symbol | salvata | provider | portafogli |"
+              echo "|---|---|---|---|---|---|"
+              jq -r 'def md: tostring | gsub("[\r\n]"; " ") | gsub("\\|"; "\\|");
+                .changes[] | "| \(.asset_id) | \(.symbol | md) | \(.provider_symbol | md) | \(.stored | md) | \(.provider | md) | \(.portfolio_count) |"' preview.json
+              echo ""
+            fi
+            if (( skipped > 0 )); then
+              echo "| id | simbolo | provider_symbol | motivo (saltato) |"
+              echo "|---|---|---|---|"
+              jq -r 'def md: tostring | gsub("[\r\n]"; " ") | gsub("\\|"; "\\|");
+                .skipped[] | "| \(.asset_id) | \(.symbol | md) | \(.provider_symbol // "-" | md) | \(.reason | md) |"' preview.json
+              echo ""
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Quote currency preview (more assets)
+        shell: bash
+        run: |
+          set -euo pipefail
+          total="$(wc -l < preview-lines.txt)"
+          if (( total <= 9 )); then
+            echo "Nessun altro asset da annotare (${total} già annotati)"
+            exit 0
+          fi
+          if (( total <= 19 )); then
+            sed -n '10,19{s/%/%25/g;s/^/::notice::/;p}' preview-lines.txt
+            exit 0
+          fi
+          # Asset 10-18, poi gli id degli altri in un'unica annotazione (elenco completo nel log e nel riepilogo).
+          sed -n '10,18{s/%/%25/g;s/^/::notice::/;p}' preview-lines.txt
+          jq -r '
+            (.changes | length) as $c
+            | [.changes[18:][].asset_id | tostring] as $oc
+            | [.skipped[(if $c >= 18 then 0 else 18 - $c end):][].asset_id | tostring] as $os
+            | "::notice::" + ("ALTRI \(($oc | length) + ($os | length)) asset (dettagli nel log e nel riepilogo): CAMBIO id \(if $oc == [] then "-" else ($oc | join(",")) end); SALTATO id \(if $os == [] then "-" else ($os | join(",")) end)"
+              | if length > 195 then .[0:194] + "…" else . end)
+          ' preview.json
+
+      - name: Apply quote currency changes
+        if: inputs.mode == 'apply'
+        shell: bash
+        env:
+          PREVIEW_CHANGES: ${{ steps.preview.outputs.changes }}
+          SELECTED_IDS: ${{ steps.config.outputs.asset_ids }}
+        run: |
+          set -euo pipefail
+          base="${API_BASE_URL%/}"
+          if (( PREVIEW_CHANGES == 0 )); then
+            echo "::notice::APPLICA: nessuna modifica nell'anteprima, niente da applicare"
+            exit 0
+          fi
+          if [[ "${SELECTED_IDS}" == "[]" ]]; then
+            ids_json="$(jq -c '[.changes[].asset_id] | unique' preview.json)"
+          else
+            ids_json="${SELECTED_IDS}"
+            outside="$(jq -r --argjson ids "${ids_json}" \
+              '[.changes[].asset_id] as $p | [$ids[] | select(. as $i | any($p[]; . == $i) | not) | tostring] | join(",")' preview.json)"
+            if [[ -n "${outside}" ]]; then
+              # Nel log soltanto: l'esito per ciascuno arriva nelle annotazioni NON APPLICATO.
+              echo "id non tra le modifiche dell'anteprima, inviati comunque (decide il server): ${outside}"
+            fi
+          fi
+          count="$(jq 'length' <<< "${ids_json}")"
+          if (( count > 500 )); then
+            echo "::error::${count} modifiche: al massimo 500 per esecuzione, indicare asset_ids a gruppi"
+            exit 1
+          fi
+          jq -n -c --argjson ids "${ids_json}" '{asset_ids: $ids}' > apply-body.json
+          echo "POST applica: ${count} asset"
+          code="$(printf 'header = "Authorization: Bearer %s"\nheader = "Content-Type: application/json"\n' "${SYNC_TOKEN}" \
+            | curl -sS -K - -X POST --max-time 900 --data-binary @apply-body.json -o apply.json -w '%{http_code}' \
+              "${base}/api/internal/maintenance/quote-currency/apply" || true)"
+          echo "POST applica: HTTP ${code}"
+          case "${code}" in
+            200) ;;
+            404)
+              if jq -e '(.detail? // null) == "Not Found"' apply.json >/dev/null 2>&1; then
+                echo "::error::Endpoint non ancora presente: il deploy su Render con questa versione non è ancora attivo"
+              else
+                echo "::error::Endpoint disattivato (404): MARKET_DATA_SYNC_TOKEN non impostato su Render"
+              fi
+              exit 1
+              ;;
+            401) echo "::error::Token rifiutato (401): MARKET_DATA_SYNC_TOKEN diverso da quello su Render"; exit 1 ;;
+            422) echo "::error::Richiesta rifiutata (422): $(jq -r '.error.message // "-"' apply.json 2>/dev/null | cut -c1-150)"; exit 1 ;;
+            429) echo "::error::Rate limit degli endpoint interni (429): riprovare tra un'ora"; exit 1 ;;
+            *)
+              echo "::error::Risposta inattesa dall'applicazione (HTTP ${code}): rieseguire è sicuro (aggiornamento condizionale)"
+              jq -c '.error // .' apply.json 2>/dev/null | cut -c1-300 || true
+              exit 1
+              ;;
+          esac
+
+          # Una riga per asset (prima i NON APPLICATO, con il simbolo dell'anteprima, poi gli APPLICATO), nel log per intero.
+          jq -r --slurpfile preview preview.json '
+            def cut($n): tostring | gsub("[\r\n]"; " ") | if length > $n then .[0:$n - 1] + "…" else . end;
+            (($preview[0].changes + $preview[0].skipped) | map({key: (.asset_id | tostring), value: .symbol}) | from_entries) as $symbols
+            | (.not_applied[] | "NON APPLICATO id=\(.asset_id) simbolo=\($symbols[.asset_id | tostring] // "-" | cut(30)) motivo=\(.reason | cut(100))" | cut(190)),
+              (.applied[] | "APPLICATO id=\(.asset_id) simbolo=\(.symbol | cut(30)) provider_symbol=\(.provider_symbol | cut(30)) \(.stored | cut(8)) -> \(.provider | cut(8)) portafogli=\(.portfolio_count)" | cut(190))
+          ' apply.json > apply-lines.txt
+          echo "Applicazione, elenco completo ($(wc -l < apply-lines.txt) asset):"
+          cat apply-lines.txt
+
+          # Annotazioni (al massimo 10 per tipo e per passo): riepilogo, cambi, poi gli asset.
+          jq -r '
+            def cut($n): tostring | gsub("[\r\n]"; " ") | if length > $n then .[0:$n - 1] + "…" else . end;
+            def esc: gsub("%"; "%25");
+            def pairs: if length == 0 then "-" else join(",") end;
+            "::notice::" + ("APPLICA richiesti=\(.requested) applicati=\(.applied_count) non applicati=\(.not_applied | length) portafogli coinvolti=\(.portfolios_affected)" | esc),
+            "::notice::" + ("CAMBI \(.fx_days) giorni: richiesti \(.fx_pairs_requested | pairs); aggiornati \(.fx_pairs_updated | pairs); senza dati \(.fx_pairs_no_data | pairs); falliti \(.fx_pairs_failed | pairs)" | cut(190) | esc),
+            (if (.fx_pairs_failed | length) > 0 then "::warning::" + ("CAMBI non scaricati (errore): \(.fx_pairs_failed | pairs)" | cut(190) | esc) else empty end)
+          ' apply.json
+          total="$(wc -l < apply-lines.txt)"
+          if (( total <= 8 )); then
+            sed -n '1,8{s/%/%25/g;s/^/::notice::/;p}' apply-lines.txt
+          else
+            sed -n '1,7{s/%/%25/g;s/^/::notice::/;p}' apply-lines.txt
+            jq -r '
+              (.not_applied | length) as $n
+              | [.not_applied[7:][].asset_id | tostring] as $on
+              | [.applied[(if $n >= 7 then 0 else 7 - $n end):][].asset_id | tostring] as $oa
+              | "::notice::" + ("ALTRI \(($on | length) + ($oa | length)) asset (dettagli nel log e nel riepilogo): NON APPLICATO id \(if $on == [] then "-" else ($on | join(",")) end); APPLICATO id \(if $oa == [] then "-" else ($oa | join(",")) end)"
+                | if length > 195 then .[0:194] + "…" else . end)
+            ' apply.json
+          fi
+
+          {
+            echo "### Applicazione valuta di quotazione"
+            echo ""
+            jq -r '"richiesti: \(.requested), applicati: \(.applied_count), non applicati: \(.not_applied | length), portafogli coinvolti: \(.portfolios_affected)"' apply.json
+            echo ""
+            if (( $(jq '.applied | length' apply.json) > 0 )); then
+              echo "| id | simbolo | provider_symbol | da | a | portafogli |"
+              echo "|---|---|---|---|---|---|"
+              jq -r 'def md: tostring | gsub("[\r\n]"; " ") | gsub("\\|"; "\\|");
+                .applied[] | "| \(.asset_id) | \(.symbol | md) | \(.provider_symbol | md) | \(.stored | md) | \(.provider | md) | \(.portfolio_count) |"' apply.json
+              echo ""
+            fi
+            if (( $(jq '.not_applied | length' apply.json) > 0 )); then
+              echo "| id | motivo (non applicato) |"
+              echo "|---|---|"
+              jq -r 'def md: tostring | gsub("[\r\n]"; " ") | gsub("\\|"; "\\|");
+                .not_applied[] | "| \(.asset_id) | \(.reason | md) |"' apply.json
+              echo ""
+            fi
+            jq -r '"cambi (\(.fx_days) giorni): richiesti \(.fx_pairs_requested | join(", ") | if . == "" then "nessuno" else . end); aggiornati \(.fx_pairs_updated | join(", ") | if . == "" then "nessuno" else . end); senza dati \(.fx_pairs_no_data | join(", ") | if . == "" then "nessuno" else . end); falliti \(.fx_pairs_failed | join(", ") | if . == "" then "nessuno" else . end)"' apply.json
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Trigger history rebuild
+        id: rebuild
+        if: steps.config.outputs.rebuild_days != '0'
+        shell: bash
+        env:
+          REBUILD_DAYS: ${{ steps.config.outputs.rebuild_days }}
+        run: |
+          set -euo pipefail
+          base="${API_BASE_URL%/}"
+          url="${base}/api/internal/market-data/sync?lookback_days=${REBUILD_DAYS}"
+          code="$(printf 'header = "Authorization: Bearer %s"\n' "${SYNC_TOKEN}" \
+            | curl -sS -K - -X POST --max-time 60 -o rebuild.json -w '%{http_code}' "${url}" || true)"
+          echo "POST ricostruzione (${REBUILD_DAYS} giorni): HTTP ${code}"
+          case "${code}" in
+            202)
+              days="$(jq -r '.lookback_days // empty' rebuild.json)"
+              run_id="$(jq -r '.run_id' rebuild.json)"
+              if [[ "${days}" != "${REBUILD_DAYS}" ]]; then
+                # Un backend senza lookback_days avvia una sincronizzazione normale.
+                echo "::error::Il backend ha avviato una sincronizzazione normale (run ${run_id}), non la ricostruzione: deploy su Render non ancora attivo"
+                exit 1
+              fi
+              echo "::notice::RICOSTRUZIONE avviata run_id=${run_id} giorni=${days}"
+              echo "run_id=${run_id}" >> "$GITHUB_OUTPUT"
+              echo "mode=poll" >> "$GITHUB_OUTPUT"
+              ;;
+            409)
+              run_id="$(jq -r '.run_id // empty' rebuild.json)"
+              echo "::notice::Sincronizzazione già in corso (run_id=${run_id:-?}): attendo quella"
+              echo "run_id=${run_id}" >> "$GITHUB_OUTPUT"
+              echo "mode=poll" >> "$GITHUB_OUTPUT"
+              ;;
+            200)
+              echo "::error::Il backend ha ignorato lookback_days (risposta up_to_date): deploy su Render non ancora attivo"
+              exit 1
+              ;;
+            404)
+              if jq -e '(.detail? // null) == "Not Found"' rebuild.json >/dev/null 2>&1; then
+                echo "::error::Endpoint non ancora presente: il deploy su Render con questa versione non è ancora attivo"
+              else
+                echo "::error::Endpoint disattivato (404): MARKET_DATA_SYNC_TOKEN non impostato su Render"
+              fi
+              exit 1
+              ;;
+            401) echo "::error::Token rifiutato (401): MARKET_DATA_SYNC_TOKEN diverso da quello su Render"; exit 1 ;;
+            422) echo "::error::Richiesta rifiutata (422): $(jq -r '.error.message // "-"' rebuild.json 2>/dev/null | cut -c1-150)"; exit 1 ;;
+            429) echo "::error::Rate limit degli endpoint interni (429): riprovare tra un'ora"; exit 1 ;;
+            *)
+              echo "::error::Risposta inattesa dal POST della ricostruzione (HTTP ${code})"
+              jq -c '.error // .' rebuild.json 2>/dev/null | cut -c1-300 || true
+              exit 1
+              ;;
+          esac
+
+      - name: Wait for the rebuild to finish
+        if: steps.rebuild.outputs.mode == 'poll'
+        shell: bash
+        env:
+          RUN_ID: ${{ steps.rebuild.outputs.run_id }}
+          REBUILD_DAYS: ${{ steps.config.outputs.rebuild_days }}
+        run: |
+          set -euo pipefail
+          base="${API_BASE_URL%/}"
+          # 2000 giorni su tutti gli asset in portafoglio superano i 15 minuti del job giornaliero.
+          deadline=$((SECONDS + 2400))
+          while true; do
+            sleep 20
+            code="$(printf 'header = "Authorization: Bearer %s"\n' "${SYNC_TOKEN}" \
+              | curl -sS -K - --max-time 60 -o status.json -w '%{http_code}' "${base}/api/internal/market-data/sync/status" || true)"
+            if [[ "${code}" != "200" ]]; then
+              echo "status HTTP ${code}: riprovo"
+            else
+              if [[ -n "${RUN_ID}" ]]; then
+                run="$(jq -c --argjson id "${RUN_ID}" 'if .last_run.run_id == $id then .last_run else (.running // .last_run) end' status.json)"
+              else
+                run="$(jq -c '.running // .last_run' status.json)"
+              fi
+              status="$(jq -r '.status // "unknown"' <<< "${run}")"
+              id="$(jq -r '.run_id // "?"' <<< "${run}")"
+              echo "run_id=${id} status=${status} passi completati=$(jq -r '.steps // [] | length' <<< "${run}")"
+              if [[ "${status}" != "running" && ( -z "${RUN_ID}" || "${id}" == "${RUN_ID}" ) ]]; then
+                break
+              fi
+            fi
+            if (( SECONDS >= deadline )); then
+              echo "::error::La ricostruzione non è terminata entro 40 minuti: continua sul server; per seguirla rilanciare con rebuild_days=${REBUILD_DAYS} (risponde 409 e attende la run in corso)"
+              exit 1
+            fi
+          done
+
+          trigger="$(jq -r '.trigger // "-"' <<< "${run}")"
+          jq -r '
+            def cut($n): tostring | if length > $n then .[0:$n - 1] + "…" else . end;
+            def esc: gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A");
+            "::notice::" + ("RICOSTRUZIONE run=\(.run_id) trigger=\(.trigger) stato=\(.status) asset aggiornati=\(.assets_updated // 0) non aggiornati=\(.assets_failed // 0) su \(.assets_requested // 0)" | cut(190) | esc),
+            ((.steps // [])[0:6][] | "::notice::" + ("PASSO \(.name)=\(.status) richiesti=\(.requested // "-") aggiornati=\(.updated // "-") falliti=\(.failed // "-")\(if .lookback_days then " giorni=\(.lookback_days)" else "" end)" | cut(190) | esc))
+          ' <<< "${run}"
+          lagging="$(jq -r '[.lagging[]?.symbol] | join(", ")' status.json)"
+          if [[ -n "${lagging}" ]]; then
+            jq -r '"::notice::" + ("ASSET in ritardo (\(.lagging | length)): \([.lagging[].symbol] | join(", "))" | if length > 190 then .[0:189] + "…" else . end | gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))' status.json
+          fi
+          label="Ricostruzione"
+          if [[ "${trigger}" != "admin_rebuild" ]]; then
+            label="Sincronizzazione (non ricostruzione)"
+            echo "::warning::La run seguita (trigger=${trigger}) non è una ricostruzione: rilanciare con rebuild_days=${REBUILD_DAYS}"
+          fi
+
+          {
+            echo "### Ricostruzione dello storico"
+            echo ""
+            echo "- run: ${id} (${status}), trigger: ${trigger}"
+            echo "- asset aggiornati/non aggiornati: $(jq -r '"\(.assets_updated // 0)/\(.assets_failed // 0) su \(.assets_requested // 0)"' <<< "${run}")"
+            echo "- passi: $(jq -r '[.steps[]? | "\(.name)=\(.status)"] | join(", ")' <<< "${run}")"
+            echo "- asset in ritardo: ${lagging:-nessuno}"
+            echo "- errore: $(jq -r '.error // "-" | gsub("[\r\n]"; " ")' <<< "${run}")"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          error="$(jq -r '.error // "-" | gsub("[\r\n%]"; " ") | .[0:150]' <<< "${run}")"
+          case "${status}" in
+            success)
+              echo "::notice::${label} completata (run ${id})"
+              ;;
+            partial)
+              echo "::warning::${label} parziale (run ${id}): ${error}"
+              ;;
+            *)
+              echo "::error::${label} ${status} (run ${id}): ${error}"
+              exit 1
+              ;;
+          esac

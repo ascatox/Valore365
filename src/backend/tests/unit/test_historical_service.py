@@ -212,8 +212,20 @@ class _Bar:
         self.volume = 100.0
 
 
+# Data fissa (un mercoledi'): backfill_daily calcola la finestra da date.today().
+# Con la data reale, nei weekend _history(1, ...) era vuoto (oggi non e' un
+# giorno di borsa) e i test sul fallback ISIN fallivano.
+_TODAY = date(2026, 3, 11)
+
+
+class _FixedDate(date):
+    @classmethod
+    def today(cls):
+        return _TODAY
+
+
 def _history(days: int, close: float):
-    today = date.today()
+    today = _TODAY
     return [_Bar(today - timedelta(days=i), close) for i in range(days) if (today - timedelta(days=i)).weekday() < 5]
 
 
@@ -259,6 +271,8 @@ def _patch(monkeypatch, client, candidates):
 
     monkeypatch.setattr(mod, 'make_finance_client', lambda _: client)
     monkeypatch.setattr(mod, 'resolve_provider_symbol_candidates', lambda symbol, isin: candidates)
+    # Stessa data di _history(): la finestra del backfill non dipende dal giorno reale.
+    monkeypatch.setattr(mod, 'date', _FixedDate)
 
 
 def test_backfill_switches_to_isin_candidate_when_history_is_insufficient(monkeypatch):
