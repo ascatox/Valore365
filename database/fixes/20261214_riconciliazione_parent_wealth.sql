@@ -9,7 +9,9 @@
 --      del report, si tengono le fees = 19 e si pulisce la quantità sporca
 --      (es. 2.9999999848 -> 3).
 --   2. Inserisce la vendita mancante di 11 EQQQ.DE del 13/10/2026 (Wealth)
---      -> quantità V365 22 => 11 (come da report).
+--      -> quantità V365 22 => 11 (come da report). Si vende l'intera
+--      quantità netta di Wealth (10.99999...: residui di arrotondamento),
+--      così la posizione va a zero esatto invece che negativa.
 --   3. Inserisce i 3 acquisti mancanti IWVL.L (31 + 63 + 63 = 157 quote)
 --      -> quantità V365 354 => 511 (come da report).
 --
@@ -109,8 +111,9 @@ begin
       join assets a on a.id = t.asset_id
      where t.portfolio_id = p.wealth_id
        and a.isin = 'IE0032077012';
-    if eqqq_qty < 11 then
-      raise exception 'Wealth detiene % EQQQ.DE: la vendita di 11 va attribuita a un altro portafoglio', eqqq_qty;
+    -- Tolleranza per i residui di arrotondamento (es. 10.9999942633).
+    if abs(eqqq_qty - 11) > 0.001 then
+      raise exception 'Wealth detiene % EQQQ.DE, attese ~11: verificare a quale portafoglio attribuire la vendita', eqqq_qty;
     end if;
   end if;
 end $$;
@@ -170,7 +173,12 @@ update transactions
 -- -----------------------------------------------------------------------------
 with params as (select * from fix_params),
 new_tx (portfolio_id, isin, side, trade_at, quantity, price, label) as (
-  select p.wealth_id, 'IE0032077012', 'sell', timestamptz '2026-10-13 00:00:00+00', 11::numeric, 665.07::numeric,
+  select p.wealth_id, 'IE0032077012', 'sell', timestamptz '2026-10-13 00:00:00+00',
+         -- quantità netta di Wealth calcolata dopo le correzioni della sezione 1
+         (select sum(case t.side when 'buy' then t.quantity when 'sell' then -t.quantity else 0 end)
+            from transactions t join assets a on a.id = t.asset_id
+           where t.portfolio_id = p.wealth_id and a.isin = 'IE0032077012'),
+         665.07::numeric,
          'EQQQ.DE vendita 11 mancante (report: 15 vendute, 4 registrate)'
     from params p
   union all
