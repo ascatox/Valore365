@@ -1377,6 +1377,42 @@ def test_xray_sums_fails_on_exposure_over_total_with_cash_or_without_unclassifie
     assert_status(check(D.check_xray_sums, _xray_ctx(xray_out(GEO, SECTOR, (70.0, 20.0, 0.0))), SCOPE_P1), "fail")
 
 
+def test_xray_sums_pass_on_real_output_with_three_statuses(monkeypatch):
+    """Caso di produzione (2026-12-15): quote available/not_applicable/missing tutte non nulle.
+
+    Arrotondate una per una al decimo sommavano a 100,1 (62,5 + 25,3 + 12,3) e la regola falliva
+    anche se le esposizioni erano giuste; il servizio ora assegna il residuo alla quota maggiore.
+    """
+    from app.copilot_tools import _get_xray_summary
+    from app.finance_client import ProviderEtfHolding
+    from app.services.portfolio_doctor import _xray
+    from app.services.portfolio_doctor._holdings import AnalyzedHolding
+
+    def h(aid, symbol, name, weight):
+        return AnalyzedHolding(asset_id=aid, symbol=symbol, name=name, asset_type="etf",
+                               quote_currency="EUR", market_value=weight * 100.0, weight_pct=weight)
+
+    holdings = [h(1, "VTI", "Vanguard Total Stock Market ETF", 62.46), h(2, "GLD", "SPDR Gold Shares", 25.27),
+                h(3, "VEUR", "Vanguard FTSE Developed Europe UCITS ETF", 12.27)]
+    repo = SimpleNamespace(
+        get_etf_enrichment_bulk=lambda ids: {1: {"country_weights": [{"name": "Stati Uniti", "percentage": 99.1}],
+                                                 "sector_weights": [{"name": "Tecnologia", "percentage": 31.7}]}},
+        get_asset_pricing_symbols=lambda ids, provider: {},
+        get_asset_metadata_bulk=lambda ids: {},
+    )
+    yahoo = {"VTI": [ProviderEtfHolding(symbol=f"S{i}", name=f"S{i}", weight=0.03) for i in range(10)]}
+    finance = SimpleNamespace(get_etf_top_holdings=lambda s: yahoo.get(s, []))
+    monkeypatch.setattr(_xray, "_load_holdings", lambda r, scope, user_id: holdings)
+    monkeypatch.setattr(_xray, "resolve_doctor_scope", lambda r, pid, uid: (pid, {"portfolio_id": pid}))
+    _xray._top_holdings_cache.clear()
+    xray = _get_xray_summary({}, repo, None, P1, "u", finance_client=finance)
+    _xray._top_holdings_cache.clear()
+
+    assert all(xray[k] > 0 for k in ("available_pct", "not_applicable_pct", "missing_pct"))
+    out = check(D.check_xray_sums, _xray_ctx(xray), SCOPE_P1)
+    assert_status(out, "pass")
+
+
 def test_xray_sums_skips_empty():
     assert_status(check(D.check_xray_sums, _xray_ctx(xray_out(GEO, SECTOR), holdings=[]), SCOPE_P1),
                   "skip", "empty_portfolio")

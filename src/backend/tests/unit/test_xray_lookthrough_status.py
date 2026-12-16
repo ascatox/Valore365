@@ -184,7 +184,53 @@ def test_direct_stock_is_available_and_money_market_not_applicable(monkeypatch):
 def test_shares_sum_to_100(monkeypatch):
     out = _run(monkeypatch, _all_weather() + [_h(12, "VEUR", "Vanguard FTSE Developed Europe UCITS ETF", 10.0)],
                yahoo={"VTI": _vti_top10(30.0)})
-    assert out.available_pct + out.not_applicable_pct + out.missing_pct == pytest.approx(100.0, abs=0.15)
+    assert out.available_pct + out.not_applicable_pct + out.missing_pct == pytest.approx(100.0, abs=1e-9)
+
+
+def _three_statuses() -> list[AnalyzedHolding]:
+    # Pesi per cui le tre quote arrotondate una per una sommano a 100,1
+    # (62,46 → 62,5; 25,27 → 25,3; 12,27 → 12,3): il caso di D-XRAY-SUMS in produzione.
+    return [
+        _h(31, "VTI", "Vanguard Total Stock Market ETF", 62.46),
+        _h(32, "GLD", "SPDR Gold Shares", 25.27),
+        _h(33, "VEUR", "Vanguard FTSE Developed Europe UCITS ETF", 12.27),
+    ]
+
+
+def test_three_status_shares_sum_to_exactly_100(monkeypatch):
+    out = _run(monkeypatch, _three_statuses(), yahoo={"VTI": _vti_top10(30.0)})
+
+    assert _status(out) == {"VTI": "available", "GLD": "not_applicable", "VEUR": "missing"}
+    assert out.available_pct + out.not_applicable_pct + out.missing_pct == pytest.approx(100.0, abs=1e-9)
+    # Residuo dell'arrotondamento sulla quota maggiore; le altre restano arrotondate al decimo.
+    assert (out.available_pct, out.not_applicable_pct, out.missing_pct) == (62.4, 25.3, 12.3)
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_status_shares_sum_to_100_for_random_weights(monkeypatch, seed):
+    import random
+
+    rng = random.Random(seed)
+    for _ in range(200):
+        holdings = [
+            _h(41, "VTI", "Vanguard Total Stock Market ETF", rng.uniform(0.01, 50)),
+            _h(42, "GLD", "SPDR Gold Shares", rng.uniform(0.01, 50)),
+            _h(43, "VEUR", "Vanguard FTSE Developed Europe UCITS ETF", rng.uniform(0.01, 50)),
+            _h(44, "TLT", "iShares 20+ Year Treasury Bond ETF", rng.uniform(0.01, 50)),
+        ]
+        _xray._top_holdings_cache.clear()
+        out = _run(monkeypatch, holdings, yahoo={"VTI": _vti_top10(30.0)})
+        shares = (out.available_pct, out.not_applicable_pct, out.missing_pct)
+        assert sum(shares) == pytest.approx(100.0, abs=1e-9), shares
+        assert all(0.0 <= v <= 100.0 for v in shares)
+
+
+def test_finalize_shares():
+    assert _xray._finalize_shares({"a": 62.46, "b": 25.27, "c": 12.27}) == {"a": 62.4, "b": 25.3, "c": 12.3}
+    assert _xray._finalize_shares({"a": 33.33, "b": 33.33, "c": 33.34}) == {"a": 33.4, "b": 33.3, "c": 33.3}
+    assert _xray._finalize_shares({"a": 100.0, "b": 0.0, "c": 0.0}) == {"a": 100.0, "b": 0.0, "c": 0.0}
+    # Nessuna posizione: tutto a zero, nessun residuo inventato.
+    assert _xray._finalize_shares({"a": 0.0, "b": 0.0, "c": 0.0}) == {"a": 0.0, "b": 0.0, "c": 0.0}
 
 
 # --- copilot / MCP -----------------------------------------------------------------
