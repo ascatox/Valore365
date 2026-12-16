@@ -628,3 +628,51 @@ def test_get_fx_table_reads_the_series_and_converts_minor_units():
     assert fx.rate("GBP", None) == pytest.approx(1.20)
     assert fx.rate("USD", None) is None
     assert repo.engine.conn.params == [{"from_ccy": ["GBP", "USD"], "to_ccy": ["EUR"]}]
+
+
+# --- search_asset_info: provider_currency dai metadati salvati (D-LSE-QUOTE-CURRENCY) ---
+
+
+def _asset_info_repo(quote_currency: str, raw_info):
+    from unittest.mock import MagicMock
+
+    repo = MagicMock()
+    repo.get_positions.return_value = [SimpleNamespace(symbol="CSX5.L", asset_id=7)]
+    repo.get_asset.return_value = SimpleNamespace(
+        id=7, symbol="CSX5.L", name="iShares Core EURO STOXX 50", asset_type="etf",
+        quote_currency=quote_currency, isin="IE0008471009",
+    )
+    repo.get_asset_metadata.return_value = (
+        None if raw_info is _NO_META else SimpleNamespace(description=None, raw_info=raw_info)
+    )
+    repo.get_etf_enrichment.return_value = None
+    return repo
+
+
+_NO_META = object()
+
+
+@pytest.mark.parametrize(
+    ("raw_info", "expected"),
+    [
+        ({"currency": "EUR"}, "EUR"),
+        ({"currency": "GBp"}, "GBX"),
+        ('{"currency": "usd"}', "USD"),
+        ({"currency": ""}, None),
+        ({"currency": 12}, None),
+        ({}, None),
+        (None, None),
+        ("not json", None),
+        (_NO_META, None),
+    ],
+)
+def test_search_asset_info_exposes_the_stored_provider_currency(raw_info, expected):
+    from unittest.mock import MagicMock
+
+    import app.copilot_tools as copilot_tools
+
+    repo = _asset_info_repo("EUR", raw_info)
+    out = copilot_tools._search_asset_info({"symbol": "CSX5.L"}, repo, MagicMock(), 1, "u")
+
+    assert out["currency"] == "EUR"
+    assert out["provider_currency"] == expected

@@ -1625,6 +1625,51 @@ def test_lse_quote_currency_fails_when_quote_currency_is_portfolio_base():
     assert out["evidence"][0]["observed"] == "EUR"
 
 
+def _with_provider(symbol: str, currency: str, provider_currency: str | None) -> dict:
+    out = search_info_out(symbol, currency=currency)
+    out["provider_currency"] = provider_currency
+    return out
+
+
+def test_lse_quote_currency_passes_eur_line_confirmed_by_provider():
+    # Linee in EUR della LSE (es. CSX5.L): EUR salvato e confermato dai metadati del provider.
+    out = check(D.check_lse_quote_currency, _info_ctx("CSX5.L", _with_provider("CSX5.L", "EUR", "EUR")),
+                instrument("CSX5.L"))
+    assert_status(out, "pass")
+    assert {e["path"] for e in out["evidence"]} == {"currency", "provider_currency"}
+
+
+def test_lse_quote_currency_pence_and_pounds_follow_the_provider():
+    assert_status(check(D.check_lse_quote_currency, _info_ctx("SE15.L", _with_provider("SE15.L", "GBX", "GBX")),
+                        instrument("SE15.L")), "pass")
+    assert_status(check(D.check_lse_quote_currency, _info_ctx("SE15.L", _with_provider("SE15.L", "GBX", "GBp")),
+                        instrument("SE15.L")), "pass")
+    # GBP salvato per un listing in pence: prezzi letti 100 volte troppo alti.
+    out = check(D.check_lse_quote_currency, _info_ctx("SE15.L", _with_provider("SE15.L", "GBP", "GBX")),
+                instrument("SE15.L"))
+    assert_status(out, "fail")
+    assert out["evidence"][0]["observed"] == "GBP"
+    assert out["evidence"][0]["expected"] == "GBX"
+
+
+def test_lse_quote_currency_fails_base_currency_against_provider():
+    # Asset creato con la valuta base (EUR) ma quotato in pence dal provider: da riallineare.
+    out = check(D.check_lse_quote_currency, _info_ctx("SE15.L", _with_provider("SE15.L", "EUR", "GBX")),
+                instrument("SE15.L"))
+    assert_status(out, "fail")
+    assert out["evidence"][0]["expected"] == "GBX"
+    assert "GBX" in out["reason"]
+
+
+def test_lse_quote_currency_without_provider_currency_uses_the_lse_set():
+    out = check(D.check_lse_quote_currency, _info_ctx("SE15.L", _with_provider("SE15.L", "EUR", None)),
+                instrument("SE15.L"))
+    assert_status(out, "fail")
+    assert out["evidence"][0]["expected"] == sorted(D.LSE_CURRENCIES)
+    assert_status(check(D.check_lse_quote_currency, _info_ctx("AUDUS.L", _with_provider("AUDUS.L", "USD", "")),
+                        instrument("AUDUS.L")), "pass")
+
+
 def test_lse_quote_currency_skips_non_london_without_calling_tools():
     ctx = FakeAuditContext()
     assert_status(check(D.check_lse_quote_currency, ctx, instrument("AUDEQ.MI")), "skip", "not_applicable")

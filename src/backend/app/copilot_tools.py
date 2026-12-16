@@ -12,6 +12,7 @@ import math
 from types import SimpleNamespace
 from typing import Any
 
+from .currency import normalize_provider_currency
 from .services.performance_service import PerformanceService
 from .repository import PortfolioRepository
 from .repository._utilities import CASH_MODEL_NOTE
@@ -286,6 +287,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "Restituisce: nome, tipo, valuta, ISIN, TER (expense_ratio), settore, "
             "industria, paese, market cap, P/E, dividend yield, beta, 52w high/low, "
             "volumi, margini, fund family, categoria e descrizione. "
+            "currency è la valuta di quotazione salvata; provider_currency quella del listing "
+            "secondo i metadati del provider salvati (null se non nota). "
             "Classificazione: asset_class (equity/bond/gold/commodity/cash/crypto/unknown, "
             "dal classificatore usato da stress test, salute, X-Ray e reddito) è il campo da usare "
             "per allocazione e rischio; instrument_type indica il veicolo (etc/etn/etf/fund/stock/"
@@ -1442,8 +1445,27 @@ def _search_asset_info(
     except Exception:
         meta = None
 
+    # Valuta del listing secondo il provider, dai metadati salvati (raw_info.currency,
+    # GBp -> GBX), null se non nota: prova indipendente da quote_currency, che per
+    # gli asset creati prima di TASK-41 vale la valuta base del portafoglio.
+    result["provider_currency"] = _stored_provider_currency(meta)
+
     result.update(_asset_info_classification(repo, asset["id"], result, meta))
     return result
+
+
+def _stored_provider_currency(meta: Any) -> str | None:
+    """Valuta del provider salvata in asset_metadata.raw_info, normalizzata (sola lettura)."""
+    raw = getattr(meta, "raw_info", None) if meta is not None else None
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return None
+    if not isinstance(raw, dict):
+        return None
+    value = raw.get("currency")
+    return normalize_provider_currency(value) if isinstance(value, str) else None
 
 
 ASSET_CLASS_NOTE = (
