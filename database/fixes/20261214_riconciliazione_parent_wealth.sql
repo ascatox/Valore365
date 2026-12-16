@@ -12,7 +12,8 @@
 --      -> quantità V365 22 => 11 (come da report). Si vende l'intera
 --      quantità netta di Wealth (10.99999...: residui di arrotondamento),
 --      così la posizione va a zero esatto invece che negativa.
---   3. Inserisce i 3 acquisti mancanti IWVL.L (31 + 63 + 63 = 157 quote)
+--   3. Inserisce i 3 acquisti mancanti del PAC IWVL.L su Wealth
+--      (31 + 63 + 63 = 157 quote)
 --      -> quantità V365 354 => 511 (come da report).
 --
 -- COSA NON FA (sezioni commentate in fondo, da attivare solo dopo verifica
@@ -26,9 +27,7 @@
 --   non transazioni).
 --
 -- COME LANCIARLO:
---   * Impostare il portafoglio di destinazione degli acquisti IWVL.L in
---     fix_params (iwvl_portfolio_id): il report è aggregato e non lo attribuisce.
---     Lanciare prima la query "0. Diagnostica" per vedere chi detiene IWVL.L.
+--   * Gli acquisti IWVL.L vanno su Wealth (PAC), vedi fix_params.iwvl_portfolio_id.
 --   * Prima esecuzione = DRY RUN (finisce con ROLLBACK): controllare le query
 --     di verifica, poi sostituire ROLLBACK con COMMIT e rilanciare.
 --   * Gira in un'unica transazione; ogni controllo
@@ -60,9 +59,9 @@ begin;
 create temp table fix_params on commit drop as
 select 19::bigint as parent_id,
        26::bigint as wealth_id,
-       -- !!! DA IMPOSTARE: 19 (Parent) oppure 26 (Wealth) per i 3 acquisti IWVL.L.
-       --     Lasciato NULL lo script si blocca di proposito.
-       null::bigint as iwvl_portfolio_id,
+       -- Portafoglio dei 3 acquisti IWVL.L: il PAC era su Wealth (confermato
+       -- dall'utente). Impostato a NULL lo script si blocca di proposito.
+       26::bigint as iwvl_portfolio_id,
        '[RICONC-20261214]'::text as marker;
 
 
