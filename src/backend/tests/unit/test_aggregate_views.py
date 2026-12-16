@@ -238,3 +238,42 @@ def test_doctor_services_mark_aggregate_responses():
 
     single = run_monte_carlo_projection(repo, 1, USER)
     assert (single.portfolio_id, single.portfolio_ids) == (1, None)
+
+
+def _exact_position(**kw) -> Position:
+    base = dict(asset_id=10, symbol="VWCE", name="Vanguard All-World", quantity=1030.0, avg_cost=99.0167,
+                market_price=100.0, market_value=103000.0, unrealized_pl=1012.83, unrealized_pl_pct=0.99, weight=100.0)
+    return Position(**{**base, **kw})
+
+
+def test_position_keeps_exact_values_out_of_the_api():
+    """D-AGG-SUMS: i totali si sommano dai valori non arrotondati, che non escono nell'API."""
+    exact_cost = 1030 * 99.01666666666667  # 101987,1666…
+    p = _exact_position().with_exact_values(103000.004, exact_cost)
+    assert p.exact_market_value == 103000.004 and p.exact_cost_basis == exact_cost
+    # avg_cost arrotondato a 4 decimali: 0,034 € di troppo su 1.030 quote.
+    assert abs(p.quantity * p.avg_cost - exact_cost) > 0.03
+    copy = p.model_copy()  # memo di get_positions
+    assert copy.exact_cost_basis == exact_cost and copy.exact_market_value == 103000.004
+    dumped = p.model_dump()
+    assert "_exact_cost_basis" not in dumped and "exact_cost_basis" not in dumped
+    assert "exact" not in p.model_dump_json()
+
+
+def test_position_without_exact_values_falls_back_to_rounded_fields():
+    from app.models import position_cost_basis, position_market_value
+
+    p = _exact_position()
+    assert p.exact_market_value == 103000.0
+    assert p.exact_cost_basis == 1030.0 * 99.0167
+    duck = type("Row", (), {"quantity": 2.0, "avg_cost": 10.5, "market_value": 30.0})()
+    assert position_cost_basis(duck) == 21.0 and position_market_value(duck) == 30.0
+
+
+def test_position_row_cost_basis_uses_the_exact_cost():
+    from app.copilot_tools import position_row
+
+    exact_cost = 1030 * 99.01666666666667
+    row = position_row(_exact_position().with_exact_values(103000.0, exact_cost))
+    assert row["cost_basis"] == round(exact_cost, 2) == 101987.17
+    assert position_row(_exact_position())["cost_basis"] == round(1030.0 * 99.0167, 2) == 101987.2

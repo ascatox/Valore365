@@ -1,7 +1,7 @@
 from datetime import date, datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, PositiveInt
+from pydantic import BaseModel, ConfigDict, Field, PositiveInt, PrivateAttr
 
 
 TransactionSide = Literal['buy', 'sell', 'deposit', 'withdrawal', 'dividend', 'fee', 'interest']
@@ -373,6 +373,41 @@ class Position(BaseModel):
     # used, or, with no series at all, 1.0 (cost basis) / the avg cost (price).
     fx_missing: bool = False
     fx_missing_currencies: list[str] = Field(default_factory=list)
+
+    # Valore e costo di carico non arrotondati (non serializzati): i totali (riepilogo, vista
+    # aggregata, righe dei tool) si sommano da qui e si arrotondano una volta sola. Con
+    # quantity × avg_cost (avg_cost arrotondato a 4 decimali) l'errore cresce con la quantità
+    # e la vista aggregata, che unisce i lotti prima di arrotondare, non tornava con la somma
+    # dei portafogli (D-AGG-SUMS). None per le posizioni costruite altrove: vale il valore arrotondato.
+    _exact_market_value: float | None = PrivateAttr(default=None)
+    _exact_cost_basis: float | None = PrivateAttr(default=None)
+
+    def with_exact_values(self, market_value: float, cost_basis: float) -> "Position":
+        self._exact_market_value = market_value
+        self._exact_cost_basis = cost_basis
+        return self
+
+    @property
+    def exact_market_value(self) -> float:
+        return self.market_value if self._exact_market_value is None else self._exact_market_value
+
+    @property
+    def exact_cost_basis(self) -> float:
+        return self.quantity * self.avg_cost if self._exact_cost_basis is None else self._exact_cost_basis
+
+
+def position_market_value(p: Any) -> float:
+    """Valore di mercato non arrotondato di una posizione (``market_value`` se non è un ``Position``)."""
+    if isinstance(p, Position):
+        return p.exact_market_value
+    return float(p.market_value)
+
+
+def position_cost_basis(p: Any) -> float:
+    """Costo di carico non arrotondato di una posizione (``quantity × avg_cost`` se non è un ``Position``)."""
+    if isinstance(p, Position):
+        return p.exact_cost_basis
+    return float(p.quantity) * float(p.avg_cost)
 
 
 class PeriodPerformer(BaseModel):

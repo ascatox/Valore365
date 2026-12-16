@@ -1358,7 +1358,10 @@ sottosezione TASK-95.
   1,00 il prezzo medio (99,01666…) ha più di 4 decimali: `Position.avg_cost` è arrotondato a 4
   decimali e il costo di carico del riepilogo è Σ quantità × `avg_cost` arrotondato, quindi il costo
   dell'aggregato (1.030 `AUDEQ.MI`) si scostava di 0,05 € dalla somma dei portafogli e
-  D-AGG-SUMS falliva: difetto latente segnalato, non corretto qui.
+  D-AGG-SUMS falliva: difetto latente segnalato, non corretto qui. Corretto dopo il `fail`
+  continuo della nightly di produzione (dal 2026-11-12): `Position` conserva valore e costo non
+  arrotondati (attributi privati, fuori dall'API) e riepilogo, vista aggregata e righe di
+  `get_positions` li sommano arrotondando una volta sola (`test_aggregate_sums_with_real_fees`).
 - **Prova sul seed** (stack di `scripts/auditor/agent_stack.sh`): `pass` su 9101, 9102, 9103, 9105 e
   9107; `not_applicable` su 9104 (GBP e USD), `no_transactions` su 9106. Con le righe senza `taxes`
   `fail` su 9107 (4.075,80 ricostruiti contro 4.068,00), `pass` altrove (nessuna imposta).

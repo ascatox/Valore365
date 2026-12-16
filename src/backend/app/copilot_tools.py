@@ -16,6 +16,7 @@ from .currency import normalize_provider_currency
 from .services.performance_service import PerformanceService
 from .repository import PortfolioRepository
 from .repository._utilities import CASH_MODEL_NOTE
+from .models import position_cost_basis
 from .services.portfolio_doctor import (
     analyze_portfolio_health,
     run_monte_carlo_projection,
@@ -594,7 +595,8 @@ def position_row(p: Any) -> dict:
         "name": p.name,
         "weight": round(p.weight, 2),
         "market_value": round(p.market_value, 2),
-        "cost_basis": round(p.avg_cost * p.quantity, 2) if p.avg_cost else 0,
+        # Costo di carico non arrotondato della posizione (Position), come nel riepilogo.
+        "cost_basis": round(position_cost_basis(p), 2) if p.avg_cost else 0,
         "unrealized_pl_pct": round(p.unrealized_pl_pct, 2),
         "day_change_pct": round(p.day_change_pct, 2) if p.day_change_pct else 0,
         "quantity": float(p.quantity),
