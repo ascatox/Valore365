@@ -489,3 +489,67 @@ def test_rebalance_never_spends_cash_on_seed_9101(audit_env, monkeypatch):
     assert bad["totals.cash_after"]["observed"] == 0.0
     assert legacy["B-REB-CASH-CONSERVATION"]["status"] == "pass"
     assert legacy["B-REB-CASH-NONNEG"]["status"] == "pass"
+
+
+# ---------------------------------------------------------------------------
+# D-AGG-SUMS con commissioni reali (costo di carico arrotondato prima della somma)
+# ---------------------------------------------------------------------------
+
+# Commissioni non «tonde» sugli acquisti di AUDEQ.MI (in cinque portafogli): il prezzo medio ha più
+# di 4 decimali, come quasi sempre sui dati reali. Il seed usa commissioni scelte apposta perché
+# non succeda (TASK-93: 1,20 su 9107).
+REAL_FEES = {(9101, "AUDEQ.MI"): 1.37, (9103, "AUDEQ.MI"): 1.37, (9104, "AUDEQ.MI"): 1.37,
+             (9105, "AUDEQ.MI"): 2.11, (9107, "AUDEQ.MI"): 1.00}
+# Niente D-SUMMARY-PERFORMANCE-VALUE: il PerformanceService della fixture (di modulo) tiene in cache
+# i valori calcolati prima della modifica delle commissioni.
+AGG_RULES = ["D-AGG-SUMS", "D-AGG-POSITIONS", "D-SUMMARY-POSITIONS"]
+
+
+def _legacy_cost_basis(p) -> float:
+    """Costo di carico del riepilogo prima della correzione: quantità × prezzo medio arrotondato a 4 decimali."""
+    return p.quantity * p.avg_cost
+
+
+def test_aggregate_sums_with_real_fees(seed_db, audit_env, monkeypatch):
+    """Nightly di produzione, D-AGG-SUMS in `fail` dal 2026-11-12: il riepilogo sommava
+    `quantity × avg_cost` con `avg_cost` arrotondato a 4 decimali, così l'errore cresceva con la
+    quantità e la vista aggregata (lotti uniti, poi un solo arrotondamento) si scostava dalla somma
+    dei portafogli (ognuno arrotondato per conto suo). Col codice attuale `pass` (riepilogo, righe
+    e aggregato sommano i valori non arrotondati); col costo di prima reintrodotto `fail` su
+    `cost_basis` oltre T_sum_eur(7) = 0,045."""
+    import app.repository._summary as summary_module
+
+    engine = seed_db["engine"]
+    select_buys = (
+        "select t.id, t.fees::float8 as fees from transactions t join assets a on a.id = t.asset_id "
+        "where t.portfolio_id = :pid and a.symbol = :symbol and t.side = 'buy'"
+    )
+    original: dict[int, float] = {}
+    with engine.begin() as conn:
+        for (pid, symbol), fees in REAL_FEES.items():
+            for row in conn.execute(text(select_buys), {"pid": pid, "symbol": symbol}).mappings().all():
+                original[int(row["id"])] = float(row["fees"])
+                conn.execute(text("update transactions set fees = :fees where id = :id"),
+                             {"fees": fees, "id": int(row["id"])})
+    assert len(original) >= len(REAL_FEES)
+    try:
+        options = dict(mode="ci", rule_ids=AGG_RULES, include_instruments=False)
+        run = audit_env(RunOptions(**options))
+        bad = [r for r in run["results"] if r["status"] in ("fail", "error")]
+        assert not bad, _describe(bad)
+        [agg] = [r for r in run["results"] if r["rule_id"] == "D-AGG-SUMS"]
+        assert agg["status"] == "pass"
+        cost = {e["path"]: e for e in agg["evidence"]}["cost_basis"]
+        assert abs(cost["observed"] - cost["expected"]) <= 0.005 * (len(PORTFOLIO_IDS) + 1) + 1e-9
+
+        monkeypatch.setattr(summary_module, "position_cost_basis", _legacy_cost_basis)
+        legacy = audit_env(RunOptions(**dict(options, rule_ids=["D-AGG-SUMS"])))
+        [agg] = legacy["results"]
+        assert agg["status"] == "fail", _describe(legacy["results"])
+        [cost] = [e for e in agg["evidence"] if e["tool"] == "get_aggregate_summary" and e["path"] == "cost_basis"]
+        assert abs(cost["observed"] - cost["expected"]) > cost["tolerance"]
+        assert {e["path"] for e in agg["evidence"] if e["tool"] == "get_aggregate_summary"} == {"cost_basis"}
+    finally:
+        with engine.begin() as conn:
+            for tx_id, fees in original.items():
+                conn.execute(text("update transactions set fees = :fees where id = :id"), {"fees": fees, "id": tx_id})

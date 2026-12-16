@@ -951,10 +951,15 @@ valore dei soli strumenti con target, liquidità esclusa, in ogni tool del grupp
 - **Condizione:** se `geographic_exposure` non è vuoto: `|Σ valori − 100| ≤ max(0,05; 0,005 × k)`
   con k bucket; idem `sector_exposure`; se `available_pct`, `not_applicable_pct`, `missing_pct` non
   sono null: `|somma − 100| ≤ 0,05`.
-- **Tolleranze:** bucket a 2 decimali (residuo già assegnato al bucket maggiore nel servizio).
+- **Tolleranze:** bucket a 2 decimali (residuo già assegnato al bucket maggiore nel servizio); le tre
+  quote di stato a 1 decimale, arrotondate insieme con lo stesso criterio (residuo sulla quota
+  maggiore), quindi 0,05 basta.
 - **Skip:** `empty_portfolio`.
 - **Prova:** 9101, 9103, aggregato (X-Ray offline: solo schede justETF del seed).
-- **Difetto:** esposizioni sul totale con la liquidità (somma < 100) o senza «Non classificato».
+- **Difetto:** esposizioni sul totale con la liquidità (somma < 100) o senza «Non classificato»;
+  quote di stato arrotondate una per una al decimo, che con tutte e tre non nulle sommano a 99,9 o
+  100,1 (produzione, 2026-12-15: un fondo azionario senza top holdings, quindi `missing`, accanto a
+  posizioni `available` e `not_applicable`).
 
 ### D-XRAY-EMPTY
 - **Titolo:** L'analisi X-Ray di un portafoglio vuoto risponde senza errori
@@ -1004,17 +1009,23 @@ valore dei soli strumenti con target, liquidità esclusa, in ogni tool del grupp
 - **Titolo:** Gli strumenti quotati a Londra hanno una valuta di quotazione plausibile
 - **Sev.** P1 · **Area** data · **Finding** V-QUOTE-CCY-L, V365-008 · **Scope** instrument
 - **Tool:** `search_asset_info`.
-- **Condizione:** se `scope.symbol` termina con `.L` (senza distinzione di maiuscole): `currency` ∈
-  {`GBP`, `GBp`, `GBX`, `USD`}.
+- **Condizione:** se `scope.symbol` termina con `.L` (senza distinzione di maiuscole):
+  - con `provider_currency` non nulla (valuta del listing nei metadati del provider salvati,
+    `asset_metadata.raw_info.currency`, GBp → GBX): `currency` = `provider_currency` (confronto in
+    maiuscolo, GBp/GBX equivalenti). Copre le linee in EUR della LSE confermate dal provider (es.
+    `CSX5.L`, `SMEA.L`) e segnala `GBP` salvato per un listing in pence (prezzi 100 volte troppo alti);
+    è lo stesso criterio del riallineamento Admin «Valuta di quotazione degli asset»;
+  - altrimenti: `currency` ∈ {`GBP`, `GBp`, `GBX`, `USD`}.
 - **Tolleranze:** nessuna.
 - **Skip:** simbolo senza `.L` → `not_applicable`.
 - **Prova:** `AUDUS.L`, `AUDUK.L` in 9104.
 - **Difetto:** `quote_currency` = valuta base del portafoglio alla creazione dell'asset (tutti i `.L`
   in EUR). Limiti: `search_asset_info` non espone borsa né simbolo del provider, quindi un listing di
-  Londra salvato senza suffisso (es. `VWRA` con simbolo Yahoo `VWRA.L`) non è riconosciuto; esistono
-  linee in EUR alla LSE, rare nei portafogli dell'app (se un caso reale emerge si aggiunge
-  un'eccezione esplicita per ISIN). Probabile **difetto noto sui dati di produzione** finché TASK-41 è
-  aperto.
+  Londra salvato senza suffisso (es. `VWRA` con simbolo Yahoo `VWRA.L`) non è riconosciuto; le linee
+  in EUR della LSE passano solo se i metadati del provider sono stati salvati (dettaglio dell'asset,
+  aggiornamento dei metadati o backfill del TER). Correzione dei dati: area Admin → «Manutenzione
+  dati di mercato» → «Valuta di quotazione degli asset» → Verifica / Applica, oppure il workflow
+  «Market Data Maintenance» (`docs/market-data-sync.md`).
 
 ### D-FX-FLAGS-DECLARED
 - **Titolo:** Prezzi fermi, prezzi mancanti e cambi mancanti sono segnalati nel riepilogo

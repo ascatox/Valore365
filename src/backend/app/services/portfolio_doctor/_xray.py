@@ -523,9 +523,13 @@ def compute_portfolio_xray(
     funds_pct = _pct(funds_with_holdings_share)
     country_pct = _pct(classified_country)
     sector_pct = _pct(classified_sector)
-    available_pct = _pct(status_share["available"])
-    not_applicable_pct = _pct(status_share["not_applicable"])
-    missing_pct = _pct(status_share["missing"])
+    # The three status shares partition the denominator: rounded together so
+    # the published values still sum to 100 (rounded one by one they can be
+    # off by 0.1, e.g. 62.46/25.27/12.27 -> 62.5 + 25.3 + 12.3 = 100.1).
+    status_pct = _finalize_shares(status_share)
+    available_pct = status_pct["available"]
+    not_applicable_pct = status_pct["not_applicable"]
+    missing_pct = status_pct["missing"]
     applicable_share = status_share["available"] + status_share["missing"]
     applicable_pct = (
         _pct(applicable_decomposed / applicable_share * 100.0) if applicable_share > 1e-9 else None
@@ -647,6 +651,22 @@ def _not_applicable_labels(details: list[XRayEtfDetail]) -> list[str]:
 
 def _pct(value: float) -> float:
     return round(min(max(value, 0.0), 100.0), 1)
+
+
+def _finalize_shares(shares: dict[str, float]) -> dict[str, float]:
+    """Shares of a partition (summing to 100) at 1 decimal, still summing to exactly 100.
+
+    Same rule as ``_finalize_distribution``: each share rounded, the rounding
+    residual (at most a few tenths) on the largest one. Zero shares stay zero.
+    """
+    rounded = {k: _pct(v) for k, v in shares.items()}
+    if not any(rounded.values()):
+        return rounded
+    residual = round(100.0 - sum(rounded.values()), 1)
+    if residual:
+        largest = max(rounded, key=lambda k: rounded[k])
+        rounded[largest] = _pct(rounded[largest] + residual)
+    return rounded
 
 
 def _single_label(value) -> list[dict]:

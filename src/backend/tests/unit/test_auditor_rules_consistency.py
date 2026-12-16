@@ -1377,6 +1377,42 @@ def test_xray_sums_fails_on_exposure_over_total_with_cash_or_without_unclassifie
     assert_status(check(D.check_xray_sums, _xray_ctx(xray_out(GEO, SECTOR, (70.0, 20.0, 0.0))), SCOPE_P1), "fail")
 
 
+def test_xray_sums_pass_on_real_output_with_three_statuses(monkeypatch):
+    """Caso di produzione (2026-12-15): quote available/not_applicable/missing tutte non nulle.
+
+    Arrotondate una per una al decimo sommavano a 100,1 (62,5 + 25,3 + 12,3) e la regola falliva
+    anche se le esposizioni erano giuste; il servizio ora assegna il residuo alla quota maggiore.
+    """
+    from app.copilot_tools import _get_xray_summary
+    from app.finance_client import ProviderEtfHolding
+    from app.services.portfolio_doctor import _xray
+    from app.services.portfolio_doctor._holdings import AnalyzedHolding
+
+    def h(aid, symbol, name, weight):
+        return AnalyzedHolding(asset_id=aid, symbol=symbol, name=name, asset_type="etf",
+                               quote_currency="EUR", market_value=weight * 100.0, weight_pct=weight)
+
+    holdings = [h(1, "VTI", "Vanguard Total Stock Market ETF", 62.46), h(2, "GLD", "SPDR Gold Shares", 25.27),
+                h(3, "VEUR", "Vanguard FTSE Developed Europe UCITS ETF", 12.27)]
+    repo = SimpleNamespace(
+        get_etf_enrichment_bulk=lambda ids: {1: {"country_weights": [{"name": "Stati Uniti", "percentage": 99.1}],
+                                                 "sector_weights": [{"name": "Tecnologia", "percentage": 31.7}]}},
+        get_asset_pricing_symbols=lambda ids, provider: {},
+        get_asset_metadata_bulk=lambda ids: {},
+    )
+    yahoo = {"VTI": [ProviderEtfHolding(symbol=f"S{i}", name=f"S{i}", weight=0.03) for i in range(10)]}
+    finance = SimpleNamespace(get_etf_top_holdings=lambda s: yahoo.get(s, []))
+    monkeypatch.setattr(_xray, "_load_holdings", lambda r, scope, user_id: holdings)
+    monkeypatch.setattr(_xray, "resolve_doctor_scope", lambda r, pid, uid: (pid, {"portfolio_id": pid}))
+    _xray._top_holdings_cache.clear()
+    xray = _get_xray_summary({}, repo, None, P1, "u", finance_client=finance)
+    _xray._top_holdings_cache.clear()
+
+    assert all(xray[k] > 0 for k in ("available_pct", "not_applicable_pct", "missing_pct"))
+    out = check(D.check_xray_sums, _xray_ctx(xray), SCOPE_P1)
+    assert_status(out, "pass")
+
+
 def test_xray_sums_skips_empty():
     assert_status(check(D.check_xray_sums, _xray_ctx(xray_out(GEO, SECTOR), holdings=[]), SCOPE_P1),
                   "skip", "empty_portfolio")
@@ -1587,6 +1623,51 @@ def test_lse_quote_currency_fails_when_quote_currency_is_portfolio_base():
                 instrument("SE15.L"))
     assert_status(out, "fail")
     assert out["evidence"][0]["observed"] == "EUR"
+
+
+def _with_provider(symbol: str, currency: str, provider_currency: str | None) -> dict:
+    out = search_info_out(symbol, currency=currency)
+    out["provider_currency"] = provider_currency
+    return out
+
+
+def test_lse_quote_currency_passes_eur_line_confirmed_by_provider():
+    # Linee in EUR della LSE (es. CSX5.L): EUR salvato e confermato dai metadati del provider.
+    out = check(D.check_lse_quote_currency, _info_ctx("CSX5.L", _with_provider("CSX5.L", "EUR", "EUR")),
+                instrument("CSX5.L"))
+    assert_status(out, "pass")
+    assert {e["path"] for e in out["evidence"]} == {"currency", "provider_currency"}
+
+
+def test_lse_quote_currency_pence_and_pounds_follow_the_provider():
+    assert_status(check(D.check_lse_quote_currency, _info_ctx("SE15.L", _with_provider("SE15.L", "GBX", "GBX")),
+                        instrument("SE15.L")), "pass")
+    assert_status(check(D.check_lse_quote_currency, _info_ctx("SE15.L", _with_provider("SE15.L", "GBX", "GBp")),
+                        instrument("SE15.L")), "pass")
+    # GBP salvato per un listing in pence: prezzi letti 100 volte troppo alti.
+    out = check(D.check_lse_quote_currency, _info_ctx("SE15.L", _with_provider("SE15.L", "GBP", "GBX")),
+                instrument("SE15.L"))
+    assert_status(out, "fail")
+    assert out["evidence"][0]["observed"] == "GBP"
+    assert out["evidence"][0]["expected"] == "GBX"
+
+
+def test_lse_quote_currency_fails_base_currency_against_provider():
+    # Asset creato con la valuta base (EUR) ma quotato in pence dal provider: da riallineare.
+    out = check(D.check_lse_quote_currency, _info_ctx("SE15.L", _with_provider("SE15.L", "EUR", "GBX")),
+                instrument("SE15.L"))
+    assert_status(out, "fail")
+    assert out["evidence"][0]["expected"] == "GBX"
+    assert "GBX" in out["reason"]
+
+
+def test_lse_quote_currency_without_provider_currency_uses_the_lse_set():
+    out = check(D.check_lse_quote_currency, _info_ctx("SE15.L", _with_provider("SE15.L", "EUR", None)),
+                instrument("SE15.L"))
+    assert_status(out, "fail")
+    assert out["evidence"][0]["expected"] == sorted(D.LSE_CURRENCIES)
+    assert_status(check(D.check_lse_quote_currency, _info_ctx("AUDUS.L", _with_provider("AUDUS.L", "USD", "")),
+                        instrument("AUDUS.L")), "pass")
 
 
 def test_lse_quote_currency_skips_non_london_without_calling_tools():

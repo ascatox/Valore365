@@ -11,6 +11,8 @@ from ..models import (
     IntradayTimeseriesPoint,
     PortfolioSummary,
     TimeSeriesPoint,
+    position_cost_basis,
+    position_market_value,
 )
 from ._base import PositionDelta, _finite
 from ._fx import load_fx_table
@@ -64,8 +66,12 @@ class SummaryMixin:
         *,
         implicit_contributions_total: float = 0.0,
     ) -> PortfolioSummary:
-        market_value = sum(p.market_value for p in positions)
-        cost_basis = sum(p.quantity * p.avg_cost for p in positions)
+        # Somme dei valori non arrotondati delle posizioni, arrotondate una volta sola qui sotto:
+        # con le righe arrotondate (e quantity × avg_cost a 4 decimali) l'errore cresceva con
+        # numero di righe e quantità, e la vista aggregata (lotti uniti prima di arrotondare)
+        # non coincideva con la somma dei portafogli (D-AGG-SUMS).
+        market_value = sum(position_market_value(p) for p in positions)
+        cost_basis = sum(position_cost_basis(p) for p in positions)
         pl = market_value - cost_basis
         pl_pct = (pl / cost_basis * 100.0) if cost_basis else 0.0
         day_change = 0.0

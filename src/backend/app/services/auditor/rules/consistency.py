@@ -1082,10 +1082,31 @@ def check_lse_quote_currency(ctx: Any, scope: dict[str, Any]) -> dict[str, Any]:
                      [_ev("search_asset_info", args, "symbol", symbol, None, None, "senza suffisso .L")])
     info = ctx.scoped("search_asset_info", scope, {"symbol": symbol})
     currency = info.get("currency")
-    ev = _ev("search_asset_info", args, "currency", currency, sorted(LSE_CURRENCIES))
+    stored = _quote_ccy(currency)
+    provider = _quote_ccy(info.get("provider_currency"))
+    if provider is not None:
+        # Valuta del listing confermata dai metadati del provider: fa fede quella, comprese le
+        # linee in EUR della LSE (es. CSX5.L) e GBP salvato per un listing in pence (GBX).
+        ev = _ev("search_asset_info", args, "currency", currency, provider, None,
+                 "attesa la provider_currency salvata dai metadati del provider")
+        ev_provider = _ev("search_asset_info", args, "provider_currency", info.get("provider_currency"))
+        if stored != provider:
+            return _fail(f"Lo strumento quotato a Londra {symbol} ha valuta di quotazione {currency}, "
+                         f"il provider lo quota in {provider}.", [ev, ev_provider])
+        return _pass([ev, ev_provider])
+    ev = _ev("search_asset_info", args, "currency", currency, sorted(LSE_CURRENCIES), None,
+             "provider_currency non disponibile")
     if currency not in LSE_CURRENCIES:
         return _fail(f"Lo strumento quotato a Londra {symbol} ha valuta di quotazione {currency}.", [ev])
     return _pass([ev])
+
+
+def _quote_ccy(value: Any) -> str | None:
+    """Codice valuta confrontabile (maiuscolo, pence GBp/GBX -> GBX), None se assente."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    code = value.strip()
+    return "GBX" if code in ("GBp", "GBx") else code.upper()
 
 
 # ---------------------------------------------------------------------------

@@ -473,7 +473,7 @@ class PositionsMixin:
                         price_fallback=price_fallback,
                         fx_missing=bool(missing_ccys),
                         fx_missing_currencies=missing_ccys,
-                    )
+                    ).with_exact_values(_finite(market_value), _finite(cost_basis))
                 )
 
             total_market_value = sum(p.market_value for p in positions)
