@@ -870,9 +870,20 @@ class MarketCalendarEvent(BaseModel):
     actual: float | None = None
 
 
+class MarketClosure(BaseModel):
+    market: str
+    city: str
+    status: Literal['closed', 'early_close']
+    reason: str
+    # End of trading on a shortened day; None when closed or not published yet.
+    closes_at: datetime | None = None
+
+
 class MarketCalendarDay(BaseModel):
     day: date
     events: list[MarketCalendarEvent]
+    # None when the exchange calendars do not cover the day, unlike [] (all open).
+    closures: list[MarketClosure] | None = None
 
 
 class MarketCalendarResponse(BaseModel):

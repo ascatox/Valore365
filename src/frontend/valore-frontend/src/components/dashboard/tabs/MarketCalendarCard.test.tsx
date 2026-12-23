@@ -1,7 +1,7 @@
 import { MantineProvider } from '@mantine/core';
 import { fireEvent, render, screen } from '@testing-library/react';
 import { vi } from 'vitest';
-import type { MarketCalendarEvent, MarketCalendarResponse } from '../../../services/api';
+import type { MarketCalendarEvent, MarketCalendarResponse, MarketClosure } from '../../../services/api';
 import { MarketCalendarView } from './MarketCalendarCard';
 
 const baseEvent: MarketCalendarEvent = {
@@ -67,10 +67,10 @@ const data: MarketCalendarResponse = {
   ],
 };
 
-function renderView(onSymbolClick = vi.fn()) {
+function renderView(onSymbolClick = vi.fn(), view: MarketCalendarResponse = data) {
   render(
     <MantineProvider>
-      <MarketCalendarView data={data} today="2026-10-26" onSymbolClick={onSymbolClick} />
+      <MarketCalendarView data={view} today="2026-10-26" onSymbolClick={onSymbolClick} />
     </MantineProvider>,
   );
   return { onSymbolClick };
@@ -102,5 +102,55 @@ describe('MarketCalendarView', () => {
     const { onSymbolClick } = renderView();
     fireEvent.click(screen.getByLabelText('Dettagli MSFT'));
     expect(onSymbolClick).toHaveBeenCalledWith('MSFT');
+  });
+
+  const withClosures = (closures: (MarketClosure[] | null)[]): MarketCalendarResponse => ({
+    ...data,
+    warnings: [],
+    days: closures.map((c, i) => ({ day: `2026-12-${24 + i}`, events: [], closures: c })),
+  });
+
+  it('lists closed exchanges and early closes in Italian time', () => {
+    renderView(
+      undefined,
+      withClosures([
+        [
+          { market: 'Borsa Italiana', city: 'Milano', status: 'closed', reason: 'Vigilia di Natale', closes_at: null },
+          {
+            market: 'NYSE e Nasdaq',
+            city: 'New York',
+            status: 'early_close',
+            reason: 'Vigilia di Natale',
+            closes_at: '2026-12-24T18:00:00Z',
+          },
+          { market: 'Euronext', city: 'Parigi e Amsterdam', status: 'early_close', reason: 'Vigilia di Natale', closes_at: null },
+        ],
+        [],
+      ]),
+    );
+    expect(screen.getByText('Chiusure di Borsa')).toBeInTheDocument();
+    expect(screen.getByText(/^Borsa Italiana \(Milano\)/)).toHaveTextContent(
+      'Borsa Italiana (Milano): chiusa · Vigilia di Natale',
+    );
+    // 18:00 UTC is 19:00 in Rome.
+    expect(screen.getByText('chiude alle 19:00')).toBeInTheDocument();
+    expect(screen.getByText('mezza giornata')).toBeInTheDocument();
+    // The day column names full closures only.
+    expect(screen.getByText('Borse chiuse: Borsa Italiana')).toBeInTheDocument();
+  });
+
+  it('says when no exchange closes in the window', () => {
+    renderView(undefined, withClosures([[], [], []]));
+    expect(screen.getByText('Nessuna chiusura di Borsa nei prossimi 3 giorni.')).toBeInTheDocument();
+  });
+
+  it('claims nothing about closures when they are unknown', () => {
+    renderView(undefined, withClosures([[], null]));
+    expect(screen.queryByText('Chiusure di Borsa')).not.toBeInTheDocument();
+  });
+
+  it('hides closures when the backend does not send them', () => {
+    renderView();
+    expect(screen.queryByText('Chiusure di Borsa')).not.toBeInTheDocument();
   });
 });

@@ -14,10 +14,10 @@ import {
   ThemeIcon,
   UnstyledButton,
 } from '@mantine/core';
-import { IconBuildingBank, IconCalendarEvent, IconChartLine, IconFlame, IconReportMoney } from '@tabler/icons-react';
+import { IconBuildingBank, IconCalendarEvent, IconChartLine, IconDoorOff, IconFlame, IconReportMoney } from '@tabler/icons-react';
 import { formatNum } from '../formatters';
 import { DEFAULT_MARKET_CALENDAR_DAYS, useMarketCalendar } from '../hooks/queries';
-import type { MarketCalendarCategory, MarketCalendarEvent, MarketCalendarResponse } from '../../../services/api';
+import type { MarketCalendarCategory, MarketCalendarEvent, MarketCalendarResponse, MarketClosure } from '../../../services/api';
 
 const CALENDAR_TZ = 'Europe/Rome';
 // Events per day shown before "Mostra altri": high-impact ones are always shown.
@@ -72,6 +72,53 @@ function eventDetails(event: MarketCalendarEvent): string | null {
     if (event.previous != null) parts.push(`Prec. ${formatValue(event.previous)}`);
   }
   return parts.length > 0 ? parts.join(' · ') : null;
+}
+
+const closureTime = (closure: MarketClosure) =>
+  closure.closes_at ? `chiude alle ${timeFormatter.format(new Date(closure.closes_at))}` : 'mezza giornata';
+
+function Closures({ data }: { data: MarketCalendarResponse }) {
+  // Without closures for every day, saying nothing beats implying that markets are open.
+  if (data.days.some((d) => d.closures == null)) return null;
+  const affected = data.days.filter((d) => d.closures!.length > 0);
+
+  return (
+    <Paper radius="sm" p="sm" bg="var(--mantine-color-default-hover)">
+      <Group gap={6} mb={6}>
+        <IconDoorOff size={16} color="var(--mantine-color-gray-6)" />
+        <Text fw={600} size="sm">
+          Chiusure di Borsa
+        </Text>
+      </Group>
+      {affected.length === 0 ? (
+        <Text size="sm" c="dimmed">
+          Nessuna chiusura di Borsa nei prossimi {data.days.length} giorni.
+        </Text>
+      ) : (
+        <SimpleGrid cols={{ base: 1, sm: Math.min(affected.length, 2), lg: Math.min(affected.length, 3) }} spacing="sm" verticalSpacing={8}>
+          {affected.map((d) => (
+            <div key={d.day}>
+              <Text size="sm" fw={600}>
+                {formatDayLabel(d.day)}
+              </Text>
+              {d.closures!.map((closure) => (
+                <Text key={closure.market} size="sm">
+                  {closure.market} ({closure.city}):{' '}
+                  <Text span fw={600} c={closure.status === 'closed' ? 'red' : undefined}>
+                    {closure.status === 'closed' ? 'chiusa' : closureTime(closure)}
+                  </Text>
+                  <Text span size="xs" c="dimmed">
+                    {' '}
+                    · {closure.reason}
+                  </Text>
+                </Text>
+              ))}
+            </div>
+          ))}
+        </SimpleGrid>
+      )}
+    </Paper>
+  );
 }
 
 function EventRow({
@@ -137,11 +184,13 @@ function EventRow({
 function DayColumn({
   day,
   events,
+  closures,
   isToday,
   onSymbolClick,
 }: {
   day: string;
   events: MarketCalendarEvent[];
+  closures: MarketClosure[];
   isToday: boolean;
   onSymbolClick?: (symbol: string) => void;
 }) {
@@ -150,6 +199,7 @@ function DayColumn({
   const visibleCount = Math.max(VISIBLE_EVENTS_PER_DAY, events.filter((e) => e.importance === 'high').length);
   const visible = expanded ? events : events.slice(0, visibleCount);
   const hiddenCount = events.length - visible.length;
+  const closedMarkets = closures.filter((c) => c.status === 'closed').map((c) => c.market);
 
   return (
     <Paper withBorder radius="sm" p="sm">
@@ -163,6 +213,11 @@ function DayColumn({
           </Badge>
         )}
       </Group>
+      {closedMarkets.length > 0 && (
+        <Text size="xs" c="red" fw={600} mb="xs">
+          Borse chiuse: {closedMarkets.join(', ')}
+        </Text>
+      )}
       {events.length === 0 ? (
         <Text size="xs" c="dimmed">
           Nessun evento di rilievo in calendario.
@@ -242,10 +297,18 @@ export function MarketCalendarView({
           ))}
         </Alert>
       )}
+      <Closures data={data} />
       <Highlights data={data} />
       <SimpleGrid cols={{ base: 1, sm: Math.min(data.days.length, 3), lg: data.days.length }} spacing="sm">
         {data.days.map((d) => (
-          <DayColumn key={d.day} day={d.day} events={d.events} isToday={d.day === today} onSymbolClick={onSymbolClick} />
+          <DayColumn
+            key={d.day}
+            day={d.day}
+            events={d.events}
+            closures={d.closures ?? []}
+            isToday={d.day === today}
+            onSymbolClick={onSymbolClick}
+          />
         ))}
       </SimpleGrid>
     </Stack>
@@ -266,7 +329,7 @@ export function MarketCalendarCard({ onSymbolClick }: { onSymbolClick?: (symbol:
           <div>
             <Text fw={700}>Prossimi giorni sui mercati</Text>
             <Text size="xs" c="dimmed">
-              Banche centrali, trimestrali delle big cap e dati macro · orari italiani
+              Chiusure di Borsa, banche centrali, trimestrali delle big cap e dati macro · orari italiani
             </Text>
           </div>
         </Group>

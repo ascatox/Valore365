@@ -68,6 +68,11 @@ adotta il [Semantic Versioning](https://semver.org/lang/it/).
     E2E Playwright con LLM finto (`scripts/e2e/tribunal_stack.sh`, `tribunal_e2e.cjs`,
     `tribunal_fake_llm.py`) e script di valutazione di prompt e modello
     (`scripts/e2e/tribunal_eval.py`); esiti in `docs/tribunale/test-report.md`.
+- **Chiusure di Borsa** nel tab Mercati, in "Prossimi giorni sui mercati" (task backlog
+  TASK-101): per i prossimi 3 o 5 giorni indica quali Borse sono chiuse o chiudono in
+  anticipo (Milano, Francoforte, Parigi e Amsterdam, Londra, New York, Tokyo), con il
+  motivo e l'orario italiano. Date ufficiali 2026 e 2027 in `constants/market_calendar.py`,
+  da estendere ogni anno; `GET /api/markets/calendar` espone `closures` per giorno.
 
 ### Changed
 
