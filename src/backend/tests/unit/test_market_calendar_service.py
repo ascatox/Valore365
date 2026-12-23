@@ -8,6 +8,7 @@ from fastapi import APIRouter, FastAPI
 from fastapi.testclient import TestClient
 
 from app.api.routes_markets import register_markets_routes
+from app.constants.market_calendar import EXCHANGE_CALENDAR_YEARS, EXCHANGE_CLOSURES
 from app.services import market_calendar_service
 from app.services.market_calendar_service import (
     EarningsRow,
@@ -17,6 +18,7 @@ from app.services.market_calendar_service import (
     earnings_events,
     earnings_rows_from_frame,
     economic_rows_from_frame,
+    exchange_closures,
     fetch_yahoo_earnings,
     fetch_earnings,
     fetch_economic_events,
@@ -253,12 +255,79 @@ def test_service_keeps_the_last_good_rows_when_a_refresh_fails():
     assert response.warnings == []
 
 
-def test_service_warns_when_central_bank_calendar_is_missing_a_year():
+def test_service_warns_when_static_calendars_are_missing_a_year():
     service = MarketCalendarService(lambda start, end: [], lambda start, end: [], _failing())
 
     response = service.get_calendar(3, today=date(2028, 1, 3))
 
-    assert response.warnings == ["Calendario delle riunioni Fed e BCE non ancora disponibile per il 2028."]
+    assert response.warnings == [
+        "Calendario delle riunioni Fed e BCE non ancora disponibile per il 2028.",
+        "Calendario delle chiusure di Borsa non ancora disponibile per il 2028.",
+    ]
+    # Unknown, not "every exchange is open".
+    assert all(day.closures is None for day in response.days)
+
+
+def _closures(day):
+    return {closure.market: closure for closure in exchange_closures(day)}
+
+
+def test_exchange_closures_tell_full_closures_from_early_closes():
+    christmas_eve = exchange_closures(date(2026, 12, 24))
+
+    assert [(c.market, c.status) for c in christmas_eve] == [
+        ("Borsa Italiana", "closed"),
+        ("Xetra", "closed"),
+        ("Euronext", "early_close"),
+        ("London Stock Exchange", "early_close"),
+        ("NYSE e Nasdaq", "early_close"),
+    ]
+    closes_at = {c.market: c.closes_at for c in christmas_eve}
+    assert closes_at["Borsa Italiana"] is None
+    # 14:05 in Paris, 12:30 in London and 13:00 in New York.
+    assert closes_at["Euronext"] == datetime(2026, 12, 24, 13, 5, tzinfo=UTC)
+    assert closes_at["London Stock Exchange"] == datetime(2026, 12, 24, 12, 30, tzinfo=UTC)
+    assert closes_at["NYSE e Nasdaq"] == datetime(2026, 12, 24, 18, 0, tzinfo=UTC)
+
+
+def test_exchange_closures_differ_by_market_around_new_year():
+    # Tokyo trades on Christmas Day; London makes up for Boxing Day on Monday.
+    christmas = _closures(date(2026, 12, 25))
+    assert "Tokyo Stock Exchange" not in christmas
+    assert {c.status for c in christmas.values()} == {"closed"} and len(christmas) == 5
+    assert list(_closures(date(2026, 12, 28))) == ["London Stock Exchange"]
+    assert exchange_closures(date(2026, 12, 29)) == []
+    new_years_eve = _closures(date(2026, 12, 31))
+    assert {m for m, c in new_years_eve.items() if c.status == "closed"} == {
+        "Borsa Italiana", "Xetra", "Tokyo Stock Exchange",
+    }
+    assert "NYSE e Nasdaq" not in new_years_eve
+
+
+def test_borsa_italiana_has_a_half_day_on_christmas_eve_2027():
+    milan = _closures(date(2027, 12, 24))["Borsa Italiana"]
+
+    assert (milan.status, milan.closes_at) == ("early_close", None)
+
+
+def test_exchange_closures_data_is_consistent():
+    assert EXCHANGE_CALENDAR_YEARS == {2026, 2027}
+    for exchange in EXCHANGE_CLOSURES:
+        days = [*exchange["closed"], *exchange["early_closes"]]
+        assert all(day.weekday() < 5 for day in days), exchange["market"]
+        assert not set(exchange["closed"]) & set(exchange["early_closes"]), exchange["market"]
+
+
+def test_service_attaches_closures_to_each_day_of_the_window():
+    service = MarketCalendarService(lambda start, end: [], lambda start, end: [], _failing())
+
+    response = service.get_calendar(3, today=date(2026, 12, 25))
+
+    assert [[c.market for c in day.closures] for day in response.days] == [
+        ["Borsa Italiana", "Xetra", "Euronext", "London Stock Exchange", "NYSE e Nasdaq"],
+        ["London Stock Exchange"],
+        [],
+    ]
 
 
 def test_rows_from_frames_parse_yfinance_columns():

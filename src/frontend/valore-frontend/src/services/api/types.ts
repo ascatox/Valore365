@@ -1131,9 +1131,21 @@ export interface MarketCalendarEvent {
   actual: number | null;
 }
 
+export interface MarketClosure {
+  market: string;
+  city: string;
+  status: 'closed' | 'early_close';
+  reason: string;
+  // End of trading on a shortened day; null when closed or not published yet.
+  closes_at: string | null;
+}
+
 export interface MarketCalendarDay {
   day: string;
   events: MarketCalendarEvent[];
+  // null when the exchange calendars do not cover the day, unlike [] (all open);
+  // missing when the backend predates closures.
+  closures?: MarketClosure[] | null;
 }
 
 export interface MarketCalendarResponse {

@@ -3,13 +3,14 @@
 Central bank meeting dates do not come from any market-data provider: the Fed
 and the ECB publish them a year or more in advance, so they live here. Add the
 following year when the two calendars are published (usually by the summer):
-the outlook reports a warning for any day whose year is not covered.
+the outlook reports a warning for any day whose year is not covered. The same
+goes for the closures of the exchanges (EXCHANGE_CLOSURES, with its own sources).
 
-Sources: federalreserve.gov/monetarypolicy/fomccalendars.htm and
+Central bank sources: federalreserve.gov/monetarypolicy/fomccalendars.htm and
 ecb.europa.eu/press/calendars/mgcgc. FOMC 2027 dates are still tentative.
 """
 
-from datetime import date
+from datetime import date, time
 
 # Each meeting is listed by its decision day (the second day of the meeting);
 # True marks the meetings that also publish staff projections (Fed SEP and dot
@@ -80,6 +81,195 @@ CENTRAL_BANKS: dict[str, dict] = {
 # Years for which every central bank above has its full schedule.
 CENTRAL_BANK_CALENDAR_YEARS: frozenset[int] = frozenset.intersection(
     *(frozenset(d.year for d in bank["decision_days"]) for bank in CENTRAL_BANKS.values())
+)
+
+# Weekday closures and shortened sessions of the exchanges, as published by each
+# of them (weekends are left out). Extend every exchange with the following year
+# when the calendars come out, usually by December: the outlook reports a warning
+# for any day whose year is not covered. ``early_closes`` maps the day to the end
+# of continuous trading in local time, None when the exchange has not published it.
+#
+# Sources: euronext.com/en/trading/trading-hours-holidays and borsaitaliana.it
+# (Calendario di Borsa e orari di negoziazione), cashmarket.deutsche-boerse.com
+# (Trading calendar), londonstockexchange.com/equities-trading/business-days,
+# nyse.com/trade/hours-calendars and jpx.co.jp/english/corporate/about-jpx/calendar.
+EXCHANGE_CLOSURES: list[dict] = [
+    {
+        "market": "Borsa Italiana",
+        "city": "Milano",
+        "tz": "Europe/Rome",
+        "closed": {
+            date(2026, 1, 1): "Capodanno",
+            date(2026, 4, 3): "Venerdì Santo",
+            date(2026, 4, 6): "Lunedì dell'Angelo",
+            date(2026, 5, 1): "Festa del Lavoro",
+            date(2026, 12, 24): "Vigilia di Natale",
+            date(2026, 12, 25): "Natale",
+            date(2026, 12, 31): "San Silvestro",
+            date(2027, 1, 1): "Capodanno",
+            date(2027, 3, 26): "Venerdì Santo",
+            date(2027, 3, 29): "Lunedì dell'Angelo",
+        },
+        # From 2027 Milan follows the other Euronext markets: half days, not closures.
+        "early_closes": {
+            date(2027, 12, 24): ("Vigilia di Natale", None),
+            date(2027, 12, 31): ("San Silvestro", None),
+        },
+    },
+    {
+        "market": "Xetra",
+        "city": "Francoforte",
+        "tz": "Europe/Berlin",
+        "closed": {
+            date(2026, 1, 1): "Capodanno",
+            date(2026, 4, 3): "Venerdì Santo",
+            date(2026, 4, 6): "Lunedì dell'Angelo",
+            date(2026, 5, 1): "Festa del Lavoro",
+            date(2026, 12, 24): "Vigilia di Natale",
+            date(2026, 12, 25): "Natale",
+            date(2026, 12, 31): "San Silvestro",
+            date(2027, 1, 1): "Capodanno",
+            date(2027, 3, 26): "Venerdì Santo",
+            date(2027, 3, 29): "Lunedì dell'Angelo",
+            date(2027, 12, 24): "Vigilia di Natale",
+            date(2027, 12, 31): "San Silvestro",
+        },
+        # The hours of 30 December 2027 will be confirmed by a circular: add them then.
+        "early_closes": {
+            date(2026, 12, 30): ("Ultima seduta dell'anno", time(14, 0)),
+        },
+    },
+    {
+        "market": "Euronext",
+        "city": "Parigi e Amsterdam",
+        "tz": "Europe/Paris",
+        "closed": {
+            date(2026, 1, 1): "Capodanno",
+            date(2026, 4, 3): "Venerdì Santo",
+            date(2026, 4, 6): "Lunedì dell'Angelo",
+            date(2026, 5, 1): "Festa del Lavoro",
+            date(2026, 12, 25): "Natale",
+            date(2027, 1, 1): "Capodanno",
+            date(2027, 3, 26): "Venerdì Santo",
+            date(2027, 3, 29): "Lunedì dell'Angelo",
+        },
+        "early_closes": {
+            date(2026, 12, 24): ("Vigilia di Natale", time(14, 5)),
+            date(2026, 12, 31): ("San Silvestro", time(14, 5)),
+            date(2027, 12, 24): ("Vigilia di Natale", None),
+            date(2027, 12, 31): ("San Silvestro", None),
+        },
+    },
+    {
+        "market": "London Stock Exchange",
+        "city": "Londra",
+        "tz": "Europe/London",
+        "closed": {
+            date(2026, 1, 1): "Capodanno",
+            date(2026, 4, 3): "Venerdì Santo",
+            date(2026, 4, 6): "Lunedì dell'Angelo",
+            date(2026, 5, 4): "Early May Bank Holiday",
+            date(2026, 5, 25): "Spring Bank Holiday",
+            date(2026, 8, 31): "Summer Bank Holiday",
+            date(2026, 12, 25): "Natale",
+            date(2026, 12, 28): "Boxing Day (recupero)",
+            date(2027, 1, 1): "Capodanno",
+            date(2027, 3, 26): "Venerdì Santo",
+            date(2027, 3, 29): "Lunedì dell'Angelo",
+            date(2027, 5, 3): "Early May Bank Holiday",
+            date(2027, 5, 31): "Spring Bank Holiday",
+            date(2027, 8, 30): "Summer Bank Holiday",
+            date(2027, 12, 27): "Natale (recupero)",
+            date(2027, 12, 28): "Boxing Day (recupero)",
+        },
+        "early_closes": {
+            date(2026, 12, 24): ("Vigilia di Natale", time(12, 30)),
+            date(2026, 12, 31): ("San Silvestro", time(12, 30)),
+            date(2027, 12, 24): ("Vigilia di Natale", time(12, 30)),
+            date(2027, 12, 31): ("San Silvestro", time(12, 30)),
+        },
+    },
+    {
+        "market": "NYSE e Nasdaq",
+        "city": "New York",
+        "tz": "America/New_York",
+        "closed": {
+            date(2026, 1, 1): "Capodanno",
+            date(2026, 1, 19): "Martin Luther King Jr. Day",
+            date(2026, 2, 16): "Presidents' Day",
+            date(2026, 4, 3): "Venerdì Santo",
+            date(2026, 5, 25): "Memorial Day",
+            date(2026, 6, 19): "Juneteenth",
+            date(2026, 7, 3): "Independence Day (anticipato)",
+            date(2026, 9, 7): "Labor Day",
+            date(2026, 11, 26): "Thanksgiving",
+            date(2026, 12, 25): "Natale",
+            date(2027, 1, 1): "Capodanno",
+            date(2027, 1, 18): "Martin Luther King Jr. Day",
+            date(2027, 2, 15): "Presidents' Day",
+            date(2027, 3, 26): "Venerdì Santo",
+            date(2027, 5, 31): "Memorial Day",
+            date(2027, 6, 18): "Juneteenth (anticipato)",
+            date(2027, 7, 5): "Independence Day (recupero)",
+            date(2027, 9, 6): "Labor Day",
+            date(2027, 11, 25): "Thanksgiving",
+            date(2027, 12, 24): "Natale (anticipato)",
+        },
+        "early_closes": {
+            date(2026, 11, 27): ("Giorno dopo Thanksgiving", time(13, 0)),
+            date(2026, 12, 24): ("Vigilia di Natale", time(13, 0)),
+            date(2027, 11, 26): ("Giorno dopo Thanksgiving", time(13, 0)),
+        },
+    },
+    {
+        "market": "Tokyo Stock Exchange",
+        "city": "Tokyo",
+        "tz": "Asia/Tokyo",
+        "closed": {
+            date(2026, 1, 1): "Capodanno",
+            date(2026, 1, 2): "Festività di inizio anno",
+            date(2026, 1, 12): "Festa della maggiore età",
+            date(2026, 2, 11): "Fondazione dello Stato",
+            date(2026, 2, 23): "Compleanno dell'Imperatore",
+            date(2026, 3, 20): "Equinozio di primavera",
+            date(2026, 4, 29): "Giorno Showa",
+            date(2026, 5, 4): "Festa del verde",
+            date(2026, 5, 5): "Festa dei bambini",
+            date(2026, 5, 6): "Festa della Costituzione (recupero)",
+            date(2026, 7, 20): "Festa del mare",
+            date(2026, 8, 11): "Festa della montagna",
+            date(2026, 9, 21): "Festa degli anziani",
+            date(2026, 9, 22): "Festività nazionale",
+            date(2026, 9, 23): "Equinozio d'autunno",
+            date(2026, 10, 12): "Festa dello sport",
+            date(2026, 11, 3): "Festa della cultura",
+            date(2026, 11, 23): "Festa del lavoro",
+            date(2026, 12, 31): "San Silvestro",
+            date(2027, 1, 1): "Capodanno",
+            date(2027, 1, 11): "Festa della maggiore età",
+            date(2027, 2, 11): "Fondazione dello Stato",
+            date(2027, 2, 23): "Compleanno dell'Imperatore",
+            date(2027, 3, 22): "Equinozio di primavera (recupero)",
+            date(2027, 4, 29): "Giorno Showa",
+            date(2027, 5, 3): "Festa della Costituzione",
+            date(2027, 5, 4): "Festa del verde",
+            date(2027, 5, 5): "Festa dei bambini",
+            date(2027, 7, 19): "Festa del mare",
+            date(2027, 8, 11): "Festa della montagna",
+            date(2027, 9, 20): "Festa degli anziani",
+            date(2027, 9, 23): "Equinozio d'autunno",
+            date(2027, 10, 11): "Festa dello sport",
+            date(2027, 11, 3): "Festa della cultura",
+            date(2027, 11, 23): "Festa del lavoro",
+            date(2027, 12, 31): "San Silvestro",
+        },
+        "early_closes": {},
+    },
+]
+
+# Years for which every exchange above has its closures.
+EXCHANGE_CALENDAR_YEARS: frozenset[int] = frozenset.intersection(
+    *(frozenset(d.year for d in exchange["closed"]) for exchange in EXCHANGE_CLOSURES)
 )
 
 # Companies whose results move the whole market: the largest weights of the

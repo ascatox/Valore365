@@ -1,6 +1,8 @@
-"""Upcoming market events for the Markets tab: central banks, big earnings, macro data.
+"""Upcoming market events for the Markets tab: central banks, big earnings, macro data,
+exchange closures.
 
-Central bank decisions come from the static calendar in constants/market_calendar;
+Central bank decisions and exchange closures come from the static calendars in
+constants/market_calendar;
 earnings and economic releases from Financial Modeling Prep when an API key is
 configured, then from Yahoo's calendars through yfinance; when both earnings
 calendars fail, Big Tech earnings dates are looked up one symbol at a time. A provider failure keeps the rows of the last successful fetch for the same
@@ -30,11 +32,13 @@ from ..constants.market_calendar import (
     EARNINGS_HIGH_IMPACT_MARKET_CAP_USD,
     EARNINGS_MIN_MARKET_CAP_USD,
     EURO_AREA_REGIONS,
+    EXCHANGE_CALENDAR_YEARS,
+    EXCHANGE_CLOSURES,
     LARGE_CAP_COMPANIES,
     MACRO_EVENT_RULES,
     MEGA_CAP_SYMBOLS,
 )
-from ..models import MarketCalendarDay, MarketCalendarEvent, MarketCalendarResponse
+from ..models import MarketCalendarDay, MarketCalendarEvent, MarketCalendarResponse, MarketClosure
 
 logger = logging.getLogger(__name__)
 
@@ -99,7 +103,8 @@ EconomicFetcher = Callable[[date, date], list[EconomicRow]]
 
 
 def upcoming_trading_days(today: date, count: int) -> list[date]:
-    """The next ``count`` weekdays, today included. Exchange holidays are not skipped."""
+    """The next ``count`` weekdays, today included. Exchange holidays are not
+    skipped: they differ by market and exchange_closures reports them."""
     days: list[date] = []
     current = today
     while len(days) < count:
@@ -135,6 +140,28 @@ def central_bank_events(days: list[date]) -> list[MarketCalendarEvent]:
                 tags=tags,
             ))
     return events
+
+
+def exchange_closures(day: date) -> list[MarketClosure] | None:
+    """Exchanges closed or closing early on ``day``, full closures first; None when
+    the static calendars do not cover its year."""
+    if day.year not in EXCHANGE_CALENDAR_YEARS:
+        return None
+    closed: list[MarketClosure] = []
+    early: list[MarketClosure] = []
+    for exchange in EXCHANGE_CLOSURES:
+        market, city = exchange["market"], exchange["city"]
+        if day in exchange["closed"]:
+            closed.append(MarketClosure(market=market, city=city, status="closed", reason=exchange["closed"][day]))
+        elif day in exchange["early_closes"]:
+            reason, local_time = exchange["early_closes"][day]
+            closes_at = None
+            if local_time is not None:
+                closes_at = datetime.combine(day, local_time, tzinfo=ZoneInfo(exchange["tz"])).astimezone(UTC)
+            early.append(MarketClosure(
+                market=market, city=city, status="early_close", reason=reason, closes_at=closes_at,
+            ))
+    return closed + early
 
 
 def earnings_events(rows: list[EarningsRow], days: list[date]) -> list[MarketCalendarEvent]:
@@ -641,6 +668,10 @@ class MarketCalendarService:
         if uncovered_years:
             years = ", ".join(str(year) for year in uncovered_years)
             warnings.append(f"Calendario delle riunioni Fed e BCE non ancora disponibile per il {years}.")
+        uncovered_years = sorted({d.year for d in days} - EXCHANGE_CALENDAR_YEARS)
+        if uncovered_years:
+            years = ", ".join(str(year) for year in uncovered_years)
+            warnings.append(f"Calendario delle chiusure di Borsa non ancora disponibile per il {years}.")
 
         if rows.earnings is None:
             warnings.append("Calendario delle trimestrali momentaneamente non disponibile.")
@@ -660,7 +691,10 @@ class MarketCalendarService:
             start_date=days[0],
             end_date=days[-1],
             timezone=CALENDAR_TZ_NAME,
-            days=[MarketCalendarDay(day=d, events=sorted(by_day[d], key=_sort_key)) for d in days],
+            days=[
+                MarketCalendarDay(day=d, events=sorted(by_day[d], key=_sort_key), closures=exchange_closures(d))
+                for d in days
+            ],
             warnings=warnings,
             generated_at=datetime.now(UTC),
         )
